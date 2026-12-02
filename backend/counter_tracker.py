@@ -1303,20 +1303,26 @@ class CounterWorker(threading.Thread):
                         if pw < 30 or ph < 30:
                             continue
 
-                        person_crop = frame[py1:py2, px1:px2]
+                        person_crop = np.ascontiguousarray(frame[py1:py2, px1:px2])
                         try:
-                            self.model_pool.face_detector.setInputSize((pw, ph))
-                            _, faces = self.model_pool.face_detector.detect(person_crop)
+                            face_lock = getattr(self.model_pool, 'face_lock', self.model_pool.lock)
+                            with face_lock:
+                                self.model_pool.face_detector.setInputSize((int(pw), int(ph)))
+                                _, faces = self.model_pool.face_detector.detect(person_crop)
                             if faces is not None and len(faces) > 0:
                                 for face in faces:
                                     f_conf = float(face[-1])
-                                    if f_conf < 0.50:
+                                    if not np.isfinite(f_conf) or f_conf < 0.50:
+                                        continue
+                                    if not np.isfinite(face[0:4]).all():
                                         continue
                                     fx, fy, fw, fh = face[0:4].astype(int)
-                                    gx1 = max(0, px1 + fx)
-                                    gy1 = max(0, py1 + fy)
-                                    gx2 = min(w, px1 + fx + fw)
-                                    gy2 = min(h, py1 + fy + fh)
+                                    if fw <= 0 or fh <= 0:
+                                        continue
+                                    gx1 = max(0, min(w, px1 + fx))
+                                    gy1 = max(0, min(h, py1 + fy))
+                                    gx2 = max(0, min(w, px1 + fx + fw))
+                                    gy2 = max(0, min(h, py1 + fy + fh))
                                     if (gx2 - gx1) < 20 or (gy2 - gy1) < 20:
                                         continue
 
@@ -1325,11 +1331,12 @@ class CounterWorker(threading.Thread):
                                     f_rgb = cv2.cvtColor(f_resized, cv2.COLOR_BGR2RGB)
                                     f_tensor = torch.from_numpy(f_rgb).permute(2, 0, 1).float() / 255.0
                                     f_tensor = ((f_tensor - 0.5) / 0.5).unsqueeze(0)
-                                    with torch.no_grad():
-                                        f_logits = self.model_pool.fer_model(f_tensor)
-                                        if isinstance(f_logits, tuple):
-                                            f_logits = f_logits[0]
-                                        f_probs = torch.softmax(f_logits, dim=1).squeeze(0).cpu().numpy()
+                                    with face_lock:
+                                        with torch.no_grad():
+                                            f_logits = self.model_pool.fer_model(f_tensor)
+                                            if isinstance(f_logits, tuple):
+                                                f_logits = f_logits[0]
+                                            f_probs = torch.softmax(f_logits, dim=1).squeeze(0).cpu().numpy()
                                     anger_score = float(f_probs[6])
                                     dom_idx = int(np.argmax(f_probs))
                                     dom_label = EMOTION_LABELS[dom_idx]
@@ -1622,6 +1629,7 @@ class CounterWorker(threading.Thread):
 class ModelPool:
     def __init__(self):
         self.lock = threading.Lock()
+        self.face_lock = threading.Lock()
         model_path = MODELS / 'yolo11n.pt'
         if not model_path.exists():
             model_path = ROOT / 'yolo11n.pt'
