@@ -124,6 +124,11 @@ PHONE_DETECTION_STAFF_ZONE_ONLY = os.environ.get('PHONE_DETECTION_STAFF_ZONE_ONL
 PHONE_CONFIDENCE_THRESHOLD = float(os.environ.get('PHONE_CONFIDENCE_THRESHOLD', '0.25'))
 # Minimum confidence for the 'mobile' object class when cross-verifying a using_phone trigger
 MOBILE_OBJECT_CONFIDENCE_THRESHOLD = float(os.environ.get('MOBILE_OBJECT_CONFIDENCE_THRESHOLD', '0.20'))
+# Adaptive inference sizing & frame cadence for smooth CPU playback while keeping full resolution on GPU
+PHONE_DETECTION_IMGSZ = int(os.environ.get('PHONE_DETECTION_IMGSZ', '1280' if 'cuda' in str(DEVICE) else '640'))
+PHONE_SCAN_INTERVAL = max(1, int(os.environ.get('PHONE_SCAN_INTERVAL', '4' if 'cuda' in str(DEVICE) else '10')))
+PERSON_SCAN_INTERVAL = max(1, int(os.environ.get('PERSON_SCAN_INTERVAL', '1' if 'cuda' in str(DEVICE) else '3')))
+ANGER_SCAN_INTERVAL = max(1, int(os.environ.get('ANGER_SCAN_INTERVAL', '6' if 'cuda' in str(DEVICE) else '12')))
 
 # ── Customer Anger & Agitation Detection Configuration ────────────────────────
 # Restrict emotion detection strictly to customer queue zone (True)
@@ -860,8 +865,8 @@ class RTSPGrabber(threading.Thread):
                         self.is_connected = False
                     break
 
-                # Discard corrupted / solid grey concealment frames from bad packet decode
-                if frame.std() < 12.0:
+                # Discard corrupted / solid grey concealment frames from bad packet decode (subsampled for speed)
+                if frame[::8, ::8].std() < 12.0:
                     continue
 
                 now = time.time()
@@ -1125,135 +1130,142 @@ class CounterWorker(threading.Thread):
                 phone_staff_only = getattr(self, 'phone_staff_only', PHONE_DETECTION_STAFF_ZONE_ONLY)
 
             self.frame_idx += 1
-            persons_in_staff = 0
-            persons_in_queue = []
+            run_person_scan = (self.frame_idx % PERSON_SCAN_INTERVAL == 0) or (len(self.tracks) == 0)
+            run_phone_scan = (self.model_pool.phone_model is not None) and (self.frame_idx % PHONE_SCAN_INTERVAL == 0)
 
-            with self.model_pool.lock:
-                results = self.model_pool.model.predict(
-                    frame,
-                    classes=[0],
-                    conf=0.35,
-                    verbose=False,
-                    device=DEVICE,
-                    imgsz=640
-                )
-
-                # Mobile Phone Detection (runs on a 4-frame cadence at imgsz=1280 for small 'mobile' objects)
-                if self.model_pool.phone_model is not None and (self.frame_idx % 4 == 0 or len(self.active_phone_detections) == 0):
-                    query_conf = min(PHONE_CONFIDENCE_THRESHOLD, MOBILE_OBJECT_CONFIDENCE_THRESHOLD) if self.model_pool.phone_mobile_classes else PHONE_CONFIDENCE_THRESHOLD
-                    phone_res = self.model_pool.phone_model.predict(
-                        frame,
-                        classes=self.model_pool.phone_query_classes,  # using_phone + not_using_phone + mobile
-                        conf=query_conf,
-                        verbose=False,
-                        device=DEVICE,
-                        imgsz=1280
-                    )
-                    using_set = set(self.model_pool.phone_using_classes)
-                    not_using_set = set(self.model_pool.phone_not_using_classes)
-                    mobile_set = set(self.model_pool.phone_mobile_classes)
-
-                    using_dets = []
-                    not_using_dets = []
-                    mobile_dets = []
-                    for pr in phone_res:
-                        if pr.boxes is not None and len(pr.boxes) > 0:
-                            p_boxes = np.nan_to_num(pr.boxes.xyxy.cpu().numpy(), nan=0.0).astype(int)
-                            p_confs = pr.boxes.conf.cpu().numpy()
-                            p_clss = pr.boxes.cls.cpu().numpy().astype(int)
-                            for pb, pc, cls_id in zip(p_boxes, p_confs, p_clss):
-                                pc_f = float(pc)
-                                if cls_id in using_set and pc_f >= PHONE_CONFIDENCE_THRESHOLD:
-                                    using_dets.append((pb, pc_f))
-                                elif cls_id in not_using_set:
-                                    not_using_dets.append((pb, pc_f))
-                                elif cls_id in mobile_set and pc_f >= MOBILE_OBJECT_CONFIDENCE_THRESHOLD:
-                                    mobile_dets.append((pb, pc_f))
-
-                    fresh_phone_dets = []
-                    has_mobile_class = bool(mobile_set)
-                    for pb, pc in using_dets:
-                        # Multi-point zone check relative to staff zone
-                        p_cx = (pb[0] + pb[2]) / 2.0
-                        p_cy = (pb[1] + pb[3]) / 2.0
-                        p_foot_y = float(pb[3]) - 2.0
-                        p_torso_y = pb[1] + 0.35 * (pb[3] - pb[1])
-                        norm_pt_center = (p_cx / w, p_cy / h)
-                        norm_pt_foot = (p_cx / w, p_foot_y / h)
-                        norm_pt_torso = (p_cx / w, p_torso_y / h)
-
-                        in_staff_zone = (
-                            _point_in_norm_poly(norm_pt_center, staff_poly) or
-                            _point_in_norm_poly(norm_pt_foot, staff_poly) or
-                            _point_in_norm_poly(norm_pt_torso, staff_poly)
+            results = None
+            if run_person_scan or run_phone_scan:
+                with self.model_pool.lock:
+                    if run_person_scan:
+                        results = self.model_pool.model.predict(
+                            frame,
+                            classes=[0],
+                            conf=0.35,
+                            verbose=False,
+                            device=DEVICE,
+                            imgsz=640
                         )
 
-                        # If configured to restrict detection to staff zone, skip detections outside
-                        if phone_staff_only and not in_staff_zone:
-                            continue
-
-                        # Suppress if an overlapping not_using_phone prediction beats/equals using_phone
-                        overlapping_not_using = [
-                            nc for nb, nc in not_using_dets
-                            if _boxes_overlap(pb, nb, min_iou=0.35, min_coverage=0.55)
-                        ]
-                        if overlapping_not_using and max(overlapping_not_using) >= pc:
-                            continue
-
-                        # Require an actual 'mobile' detection on/near this person when model supports it
-                        if has_mobile_class and (not mobile_dets or not _mobile_matches_person(pb, mobile_dets)):
-                            continue
-
-                        # Overlap with tracked person
-                        overlaps_person = len(self.tracks) == 0 or any(
-                            _boxes_overlap(pb, tr.bbox)
-                            for tr in self.tracks if tr.misses == 0
+                    # Mobile Phone Detection (strict cadence; adaptive imgsz for smooth CPU streaming)
+                    if run_phone_scan:
+                        query_conf = min(PHONE_CONFIDENCE_THRESHOLD, MOBILE_OBJECT_CONFIDENCE_THRESHOLD) if self.model_pool.phone_mobile_classes else PHONE_CONFIDENCE_THRESHOLD
+                        phone_res = self.model_pool.phone_model.predict(
+                            frame,
+                            classes=self.model_pool.phone_query_classes,  # using_phone + not_using_phone + mobile
+                            conf=query_conf,
+                            verbose=False,
+                            device=DEVICE,
+                            imgsz=PHONE_DETECTION_IMGSZ
                         )
-                        if overlaps_person:
-                            fresh_phone_dets.append((pb, pc, now))
-                    self.active_phone_detections = fresh_phone_dets
-                else:
-                    # Decay old phone detections after 1.5 seconds so boxes don't linger
-                    self.active_phone_detections = [pd for pd in self.active_phone_detections if (now - pd[2]) < 1.5]
+                        using_set = set(self.model_pool.phone_using_classes)
+                        not_using_set = set(self.model_pool.phone_not_using_classes)
+                        mobile_set = set(self.model_pool.phone_mobile_classes)
+
+                        using_dets = []
+                        not_using_dets = []
+                        mobile_dets = []
+                        for pr in phone_res:
+                            if pr.boxes is not None and len(pr.boxes) > 0:
+                                p_boxes = np.nan_to_num(pr.boxes.xyxy.cpu().numpy(), nan=0.0).astype(int)
+                                p_confs = pr.boxes.conf.cpu().numpy()
+                                p_clss = pr.boxes.cls.cpu().numpy().astype(int)
+                                for pb, pc, cls_id in zip(p_boxes, p_confs, p_clss):
+                                    pc_f = float(pc)
+                                    if cls_id in using_set and pc_f >= PHONE_CONFIDENCE_THRESHOLD:
+                                        using_dets.append((pb, pc_f))
+                                    elif cls_id in not_using_set:
+                                        not_using_dets.append((pb, pc_f))
+                                    elif cls_id in mobile_set and pc_f >= MOBILE_OBJECT_CONFIDENCE_THRESHOLD:
+                                        mobile_dets.append((pb, pc_f))
+
+                        fresh_phone_dets = []
+                        has_mobile_class = bool(mobile_set)
+                        for pb, pc in using_dets:
+                            # Multi-point zone check relative to staff zone
+                            p_cx = (pb[0] + pb[2]) / 2.0
+                            p_cy = (pb[1] + pb[3]) / 2.0
+                            p_foot_y = float(pb[3]) - 2.0
+                            p_torso_y = pb[1] + 0.35 * (pb[3] - pb[1])
+                            norm_pt_center = (p_cx / w, p_cy / h)
+                            norm_pt_foot = (p_cx / w, p_foot_y / h)
+                            norm_pt_torso = (p_cx / w, p_torso_y / h)
+
+                            in_staff_zone = (
+                                _point_in_norm_poly(norm_pt_center, staff_poly) or
+                                _point_in_norm_poly(norm_pt_foot, staff_poly) or
+                                _point_in_norm_poly(norm_pt_torso, staff_poly)
+                            )
+
+                            # If configured to restrict detection to staff zone, skip detections outside
+                            if phone_staff_only and not in_staff_zone:
+                                continue
+
+                            # Suppress if an overlapping not_using_phone prediction beats/equals using_phone
+                            overlapping_not_using = [
+                                nc for nb, nc in not_using_dets
+                                if _boxes_overlap(pb, nb, min_iou=0.35, min_coverage=0.55)
+                            ]
+                            if overlapping_not_using and max(overlapping_not_using) >= pc:
+                                continue
+
+                            # Require an actual 'mobile' detection on/near this person when model supports it
+                            if has_mobile_class and (not mobile_dets or not _mobile_matches_person(pb, mobile_dets)):
+                                continue
+
+                            # Overlap with tracked person
+                            overlaps_person = len(self.tracks) == 0 or any(
+                                _boxes_overlap(pb, tr.bbox)
+                                for tr in self.tracks if tr.misses == 0
+                            )
+                            if overlaps_person:
+                                fresh_phone_dets.append((pb, pc, now))
+                        self.active_phone_detections = fresh_phone_dets
+
+            if not run_phone_scan:
+                # Retain active phone boxes briefly between cadenced scans without stalling CPU
+                self.active_phone_detections = [pd for pd in self.active_phone_detections if (now - pd[2]) < 3.5]
 
             scan_elapsed = (time.time() - t0) * 1000
 
-            detections = []
-            for r in results:
-                if r.boxes is not None and len(r.boxes) > 0:
-                    xyxy = np.nan_to_num(r.boxes.xyxy.cpu().numpy(), nan=0.0).astype(int)
-                    confs = r.boxes.conf.cpu().numpy()
-                    for box, conf in zip(xyxy, confs):
-                        detections.append((box, float(conf)))
+            if results is not None:
+                detections = []
+                for r in results:
+                    if r.boxes is not None and len(r.boxes) > 0:
+                        xyxy = np.nan_to_num(r.boxes.xyxy.cpu().numpy(), nan=0.0).astype(int)
+                        confs = r.boxes.conf.cpu().numpy()
+                        for box, conf in zip(xyxy, confs):
+                            detections.append((box, float(conf)))
 
-            matched_tracks = set()
-            matched_dets = set()
+                matched_tracks = set()
+                matched_dets = set()
 
-            for ti, tr in enumerate(self.tracks):
-                best_iou = 0.0
-                best_di = -1
+                for ti, tr in enumerate(self.tracks):
+                    best_iou = 0.0
+                    best_di = -1
+                    for di, (box, conf) in enumerate(detections):
+                        if di in matched_dets:
+                            continue
+                        iou = _iou(tr.bbox, box)
+                        if iou > 0.25 and iou > best_iou:
+                            best_iou = iou
+                            best_di = di
+                    if best_di >= 0:
+                        tr.update(detections[best_di][0], detections[best_di][1], now)
+                        matched_tracks.add(ti)
+                        matched_dets.add(best_di)
+                    else:
+                        tr.misses += 1
+
                 for di, (box, conf) in enumerate(detections):
-                    if di in matched_dets:
-                        continue
-                    iou = _iou(tr.bbox, box)
-                    if iou > 0.25 and iou > best_iou:
-                        best_iou = iou
-                        best_di = di
-                if best_di >= 0:
-                    tr.update(detections[best_di][0], detections[best_di][1], now)
-                    matched_tracks.add(ti)
-                    matched_dets.add(best_di)
-                else:
-                    tr.misses += 1
+                    if di not in matched_dets:
+                        new_tr = Track(self.next_track_id, box, conf, now)
+                        self.next_track_id += 1
+                        self.tracks.append(new_tr)
 
-            for di, (box, conf) in enumerate(detections):
-                if di not in matched_dets:
-                    new_tr = Track(self.next_track_id, box, conf, now)
-                    self.next_track_id += 1
-                    self.tracks.append(new_tr)
+                self.tracks = [t for t in self.tracks if not t.is_dead(now, max_age_seconds=3.5)]
 
-            self.tracks = [t for t in self.tracks if not t.is_dead(now, max_age_seconds=3.5)]
-
+            persons_in_staff = 0
+            persons_in_queue = []
             for tr in self.tracks:
                 foot_x = (tr.bbox[0] + tr.bbox[2]) / 2.0
                 foot_y = float(tr.bbox[3]) - 2.0
@@ -1354,10 +1366,10 @@ class CounterWorker(threading.Thread):
 
             self.phone_usage_active = staff_using_phone
 
-            # ── Customer Agitation & Anger Emotion Detection (Cadenced every 6 frames) ──
+            # ── Customer Agitation & Anger Emotion Detection (Cadenced) ──
             fresh_anger_dets = []
             if ENABLE_ANGER_DETECTION and getattr(self.model_pool, 'face_detector', None) is not None and getattr(self.model_pool, 'fer_model', None) is not None:
-                if self.frame_idx % 6 == 0:
+                if self.frame_idx % ANGER_SCAN_INTERVAL == 0:
                     if ANGER_DETECTION_CUSTOMER_ZONE_ONLY:
                         target_tracks = [t for t in self.tracks if t.misses == 0 and t.role in ('queue', 'entering_queue')]
                     else:
