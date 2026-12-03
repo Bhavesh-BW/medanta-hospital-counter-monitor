@@ -140,7 +140,7 @@ class AutoLabeler:
         # Classify Staff 2 (Right Desk)
         if detected_staff_2:
             x1, y1, x2, y2 = detected_staff_2["box"]
-            lbl = self._classify_phone_usage(image, [x1, y1, x2, y2], default="using_phone")
+            lbl = self._classify_phone_usage(image, [x1, y1, x2, y2], default=COUNTER_2_ZONE.get("default_label", "not_using_phone"))
             shapes.append(
                 self._create_shape_dict(
                     label=lbl,
@@ -163,13 +163,14 @@ class AutoLabeler:
 
         # If phone model is available, check detection
         try:
-            res = self.phone_model.predict(crop, conf=0.45, verbose=False, device=self.device)
+            res = self.phone_model.predict(crop, conf=0.35, verbose=False, device=self.device)
             for r in res:
                 if r.boxes is not None and len(r.boxes) > 0:
-                    cls_idx = int(r.boxes.cls[0])
-                    cls_name = self.phone_model.names.get(cls_idx, "")
-                    if cls_name == "using_phone":
-                        return "using_phone"
+                    for b in r.boxes:
+                        cls_idx = int(b.cls[0])
+                        cls_name = self.phone_model.names.get(cls_idx, "")
+                        if cls_name == "using_phone":
+                            return "using_phone"
         except Exception:
             pass
 
@@ -184,8 +185,9 @@ class AutoLabeler:
         h, w = image.shape[:2]
 
         shapes = []
-        # 1. Fixed static objects
-        shapes.extend(self.detect_static_objects())
+        # 1. Fixed static objects (reception1 perspective only)
+        if not img_path.name.startswith("reception2"):
+            shapes.extend(self.detect_static_objects())
 
         # 2. Dynamic counter staff
         shapes.extend(self.detect_staff_people(img_path, image))
@@ -241,8 +243,9 @@ class AutoLabeler:
             # 1. Always preserve human-labeled annotations from input_dir
             if src_json.exists():
                 logger.info(f"[{idx}/{total_images}] Preserving existing human-labeled: {img_path.name}")
-                shutil.copy2(src_json, out_json)
-                if copy_images and not out_img.exists():
+                if src_json.resolve() != out_json.resolve():
+                    shutil.copy2(src_json, out_json)
+                if copy_images and not out_img.exists() and img_path.resolve() != out_img.resolve():
                     shutil.copy2(img_path, out_img)
                 skipped_existing += 1
                 continue
@@ -250,7 +253,7 @@ class AutoLabeler:
             # 2. Check if output JSON already exists
             if skip_existing and out_json.exists():
                 logger.info(f"[{idx}/{total_images}] Skipping already generated: {out_json.name}")
-                if copy_images and not out_img.exists():
+                if copy_images and not out_img.exists() and img_path.resolve() != out_img.resolve():
                     shutil.copy2(img_path, out_img)
                 skipped_existing += 1
                 continue
@@ -261,7 +264,7 @@ class AutoLabeler:
                 with open(out_json, "w", encoding="utf-8") as f:
                     json.dump(annotation, f, indent=2)
 
-                if copy_images and not out_img.exists():
+                if copy_images and not out_img.exists() and img_path.resolve() != out_img.resolve():
                     shutil.copy2(img_path, out_img)
 
                 newly_labeled += 1

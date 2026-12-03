@@ -104,10 +104,15 @@ USE_VIDEO_FALLBACK = os.environ.get('USE_VIDEO_FALLBACK', 'False').lower() in ('
 VIDEO_FALLBACK_FILE = 'reception1_20261102_181753_60s.mp4'
 
 # ── Mobile Phone Detection Configuration ──────────────────────────────────────
+# Active phone detection model in backend/models/ (change here or set PHONE_MODEL_FILE env var)
+# Available models in backend/models/: 'best_v3.pt' (5-class), 'best_v2.pt', 'best.pt' (2-class)
+PHONE_MODEL_FILE = os.environ.get('PHONE_MODEL_FILE', 'best_v3.pt')
 # Restrict phone detection to staff zone polygon (True = ignore queue/lobby/visitors)
 PHONE_DETECTION_STAFF_ZONE_ONLY = os.environ.get('PHONE_DETECTION_STAFF_ZONE_ONLY', 'True').lower() in ('true', '1', 'yes')
 # Confidence threshold for using_phone class (0.25 ensures robust staff phone usage detection without clipping true positives)
 PHONE_CONFIDENCE_THRESHOLD = float(os.environ.get('PHONE_CONFIDENCE_THRESHOLD', '0.25'))
+# Minimum confidence for the 'mobile' object class when cross-verifying a using_phone trigger
+MOBILE_OBJECT_CONFIDENCE_THRESHOLD = float(os.environ.get('MOBILE_OBJECT_CONFIDENCE_THRESHOLD', '0.20'))
 # ──────────────────────────────────────────────────────────────────────────────
 
 # ── Customer Anger Detection Configuration (Pluggable) ──────────────────────────
@@ -714,6 +719,18 @@ def _boxes_overlap(box_a, box_b, min_iou=0.15, min_coverage=0.30):
     return iou >= min_iou or cov >= min_coverage
 
 
+def _mobile_matches_person(person_box, mobile_dets, pad=18):
+    """Return True if any detected 'mobile' box overlaps or centers within padded person_box."""
+    px1, py1, px2, py2 = person_box[0] - pad, person_box[1] - pad, person_box[2] + pad, person_box[3] + pad
+    padded = (px1, py1, px2, py2)
+    for mb, _ in mobile_dets:
+        mcx = (mb[0] + mb[2]) * 0.5
+        mcy = (mb[1] + mb[3]) * 0.5
+        if (px1 <= mcx <= px2 and py1 <= mcy <= py2) or _boxes_overlap(mb, padded, min_iou=0.01, min_coverage=0.40):
+            return True
+    return False
+
+
 def _point_in_norm_poly(point_norm, poly_norm):
     pts = np.array([[p[0] * 1000, p[1] * 1000] for p in poly_norm], dtype=np.int32)
     test_pt = (point_norm[0] * 1000, point_norm[1] * 1000)
@@ -939,46 +956,77 @@ class CounterWorker(threading.Thread):
 
                     # Mobile Phone Detection (runs periodically every 3 frames to maintain high video FPS)
                     if self.model_pool.phone_model is not None and (self.frame_idx % 3 == 0 or len(self.active_phone_detections) == 0):
+                        query_conf = min(PHONE_CONFIDENCE_THRESHOLD, MOBILE_OBJECT_CONFIDENCE_THRESHOLD) if self.model_pool.phone_mobile_classes else PHONE_CONFIDENCE_THRESHOLD
                         phone_res = self.model_pool.phone_model.predict(
                             frame,
-                            classes=[0],  # 0: 'using_phone'
-                            conf=PHONE_CONFIDENCE_THRESHOLD,  # Configurable threshold (default 0.35)
+                            classes=self.model_pool.phone_query_classes,  # using_phone + not_using_phone + mobile
+                            conf=query_conf,
                             verbose=False,
                             device=DEVICE,
                             imgsz=1280
                         )
-                        fresh_phone_dets = []
+                        using_set = set(self.model_pool.phone_using_classes)
+                        not_using_set = set(self.model_pool.phone_not_using_classes)
+                        mobile_set = set(self.model_pool.phone_mobile_classes)
+
+                        using_dets = []
+                        not_using_dets = []
+                        mobile_dets = []
                         for pr in phone_res:
                             if pr.boxes is not None and len(pr.boxes) > 0:
                                 p_boxes = pr.boxes.xyxy.cpu().numpy().astype(int)
                                 p_confs = pr.boxes.conf.cpu().numpy()
-                                for pb, pc in zip(p_boxes, p_confs):
-                                    # Multi-point zone check relative to staff zone
-                                    p_cx = (pb[0] + pb[2]) / 2.0
-                                    p_cy = (pb[1] + pb[3]) / 2.0
-                                    p_foot_y = float(pb[3]) - 2.0
-                                    p_torso_y = pb[1] + 0.35 * (pb[3] - pb[1])
-                                    norm_pt_center = (p_cx / w, p_cy / h)
-                                    norm_pt_foot = (p_cx / w, p_foot_y / h)
-                                    norm_pt_torso = (p_cx / w, p_torso_y / h)
+                                p_clss = pr.boxes.cls.cpu().numpy().astype(int)
+                                for pb, pc, cls_id in zip(p_boxes, p_confs, p_clss):
+                                    pc_f = float(pc)
+                                    if cls_id in using_set and pc_f >= PHONE_CONFIDENCE_THRESHOLD:
+                                        using_dets.append((pb, pc_f))
+                                    elif cls_id in not_using_set:
+                                        not_using_dets.append((pb, pc_f))
+                                    elif cls_id in mobile_set and pc_f >= MOBILE_OBJECT_CONFIDENCE_THRESHOLD:
+                                        mobile_dets.append((pb, pc_f))
 
-                                    in_staff_zone = (
-                                        _point_in_norm_poly(norm_pt_center, staff_poly) or
-                                        _point_in_norm_poly(norm_pt_foot, staff_poly) or
-                                        _point_in_norm_poly(norm_pt_torso, staff_poly)
-                                    )
+                        fresh_phone_dets = []
+                        has_mobile_class = bool(mobile_set)
+                        for pb, pc in using_dets:
+                            # Multi-point zone check relative to staff zone
+                            p_cx = (pb[0] + pb[2]) / 2.0
+                            p_cy = (pb[1] + pb[3]) / 2.0
+                            p_foot_y = float(pb[3]) - 2.0
+                            p_torso_y = pb[1] + 0.35 * (pb[3] - pb[1])
+                            norm_pt_center = (p_cx / w, p_cy / h)
+                            norm_pt_foot = (p_cx / w, p_foot_y / h)
+                            norm_pt_torso = (p_cx / w, p_torso_y / h)
 
-                                    # If configured to restrict detection to staff zone, skip detections outside
-                                    if phone_staff_only and not in_staff_zone:
-                                        continue
+                            in_staff_zone = (
+                                _point_in_norm_poly(norm_pt_center, staff_poly) or
+                                _point_in_norm_poly(norm_pt_foot, staff_poly) or
+                                _point_in_norm_poly(norm_pt_torso, staff_poly)
+                            )
 
-                                    # Overlap with tracked person
-                                    overlaps_person = len(self.tracks) == 0 or any(
-                                        _boxes_overlap(pb, tr.bbox)
-                                        for tr in self.tracks if tr.misses == 0
-                                    )
-                                    if overlaps_person:
-                                        fresh_phone_dets.append((pb, float(pc), now))
+                            # If configured to restrict detection to staff zone, skip detections outside
+                            if phone_staff_only and not in_staff_zone:
+                                continue
+
+                            # Suppress if an overlapping not_using_phone prediction beats/equals using_phone
+                            overlapping_not_using = [
+                                nc for nb, nc in not_using_dets
+                                if _boxes_overlap(pb, nb, min_iou=0.35, min_coverage=0.55)
+                            ]
+                            if overlapping_not_using and max(overlapping_not_using) >= pc:
+                                continue
+
+                            # Require an actual 'mobile' detection on/near this person when model supports it
+                            if has_mobile_class and (not mobile_dets or not _mobile_matches_person(pb, mobile_dets)):
+                                continue
+
+                            # Overlap with tracked person
+                            overlaps_person = len(self.tracks) == 0 or any(
+                                _boxes_overlap(pb, tr.bbox)
+                                for tr in self.tracks if tr.misses == 0
+                            )
+                            if overlaps_person:
+                                fresh_phone_dets.append((pb, pc, now))
                         self.active_phone_detections = fresh_phone_dets
                     else:
                         # Decay old phone detections after 1.5 seconds so boxes don't linger
@@ -1417,17 +1465,41 @@ class ModelPool:
         self.model = YOLO(str(model_path))
         print("YOLO person detector loaded successfully!")
 
-        # Mobile Phone Detection Model (best.pt only)
-        phone_model_path = MODELS / 'best.pt'
-        if not phone_model_path.exists():
-            phone_model_path = ROOT / 'best.pt'
+        # Mobile Phone Detection Model (configured via PHONE_MODEL_FILE)
+        configured_phone_model = pathlib.Path(PHONE_MODEL_FILE)
+        if configured_phone_model.is_absolute():
+            phone_model_path = configured_phone_model
+        elif (MODELS / configured_phone_model).exists():
+            phone_model_path = MODELS / configured_phone_model
+        elif (ROOT / configured_phone_model).exists():
+            phone_model_path = ROOT / configured_phone_model
+        else:
+            phone_model_path = MODELS / configured_phone_model
+
+        self.phone_model_name = phone_model_path.name
+        self.phone_using_classes = [0]
+        self.phone_not_using_classes = []
+        self.phone_mobile_classes = []
+        self.phone_query_classes = [0]
         if phone_model_path.exists():
             print(f"Loading Mobile Phone detector from {phone_model_path} on {DEVICE}...")
             self.phone_model = YOLO(str(phone_model_path))
-            print(f"Mobile Phone detector loaded successfully! Classes: {self.phone_model.names}")
+            names = getattr(self.phone_model, 'names', {}) or {}
+            using_ids = [int(k) for k, v in names.items() if str(v).strip().lower() == 'using_phone']
+            not_using_ids = [int(k) for k, v in names.items() if str(v).strip().lower() == 'not_using_phone']
+            mobile_ids = [int(k) for k, v in names.items() if str(v).strip().lower() == 'mobile']
+            if using_ids:
+                self.phone_using_classes = using_ids
+            self.phone_not_using_classes = not_using_ids
+            self.phone_mobile_classes = mobile_ids
+            self.phone_query_classes = sorted(set(self.phone_using_classes + self.phone_not_using_classes + self.phone_mobile_classes))
+            print(
+                f"Mobile Phone detector loaded successfully! Model: {self.phone_model_name}, "
+                f"Classes: {names}, Query classes: {self.phone_query_classes}"
+            )
         else:
             self.phone_model = None
-            print("Notice: best.pt not found, mobile phone detection disabled.")
+            print(f"Notice: {phone_model_path} not found, mobile phone detection disabled.")
 
         # Customer Anger Detector (Pluggable)
         yunet_path = MODELS / 'face_detection_yunet_2023mar.onnx'

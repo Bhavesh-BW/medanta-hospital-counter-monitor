@@ -1,133 +1,157 @@
-"""RTSP Stream Frame Capture Helper.
+"""Video Frame Sample Extraction Helper.
 
-Captures frames at a fixed interval (default: 1 frame/sec for 200 seconds)
-directly from the live camera stream and saves them as timestamped JPEG images
-ready for annotation in AnyLabeling.
+Extracts frames at a fixed 1 FPS rate (1 frame every 1.0 second) from videos
+in the 'video_samples_medanta' folder and saves them ready for AnyLabeling
+into 'backend/samples/'.
 """
 
 import argparse
-import datetime
 import os
 import pathlib
 import sys
-import time
-
-# Ensure OpenCV uses TCP for reliable RTSP streaming without dropped packets
-os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
 import cv2
+import numpy as np
 
-DEFAULT_RTSP_URL = os.environ.get('RTSP_URL', 'rtsp://124.123.89.162:31554/live/recep1')
-DEFAULT_OUTPUT_DIR = pathlib.Path(__file__).resolve().parent.parent / 'training_samples'
+# ==============================================================================
+# 🎯 CONFIGURE YOUR VIDEO HERE:
+# Change VIDEO_NAME below whenever you want to process a different video.
+# (The video must be located in the 'video_samples_medanta' folder).
+# ==============================================================================
+VIDEO_NAME = "reception2_20261113_143448_60s.mp4"
+INTERVAL_SECONDS = 1.0  # 1 FPS sampling: extracts exactly 1 frame every 1.0 second
+# ==============================================================================
+
+# Directory Paths
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+ROOT_DIR = SCRIPT_DIR.parent.parent
+DEFAULT_VIDEO_DIR = ROOT_DIR / "video_samples_medanta"
+DEFAULT_OUTPUT_DIR = SCRIPT_DIR.parent / "samples"
 
 
-def capture_stream_samples(
-    stream_url: str = DEFAULT_RTSP_URL,
-    total_seconds: int = 200,
-    interval_seconds: float = 1.0,
-    output_dir: pathlib.Path | str = DEFAULT_OUTPUT_DIR,
-    prefix: str = "sample"
+def extract_video_samples(
+    video_name: str = VIDEO_NAME,
+    interval_seconds: float = INTERVAL_SECONDS,
+    video_dir: pathlib.Path = DEFAULT_VIDEO_DIR,
+    output_dir: pathlib.Path = DEFAULT_OUTPUT_DIR,
 ) -> int:
-    """Captures 1 frame per interval from an RTSP stream for a given duration.
+    """Extracts 1 frame every interval_seconds (1 FPS) from a video file.
 
     Args:
-        stream_url: RTSP URL of the camera stream.
-        total_seconds: Total duration to capture in seconds (default: 200).
-        interval_seconds: Interval between captured frames (default: 1.0s).
-        output_dir: Destination folder where JPEG screenshots are saved.
-        prefix: Filename prefix for saved frames.
+        video_name: Name of the video file inside 'video_samples_medanta'.
+        interval_seconds: Seconds between extracted frames (default: 1.0 = 1 FPS).
+        video_dir: Folder containing the source video files.
+        output_dir: Folder where extracted JPEG images are saved.
 
     Returns:
-        Total number of successfully saved frames.
+        Number of successfully extracted and saved frames.
     """
-    out_path = pathlib.Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    video_path = pathlib.Path(video_dir) / video_name
+    out_dir = pathlib.Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    print("=" * 65)
-    print(" 📹 RTSP Frame Capture Tool for Dataset Labeling")
-    print("=" * 65)
-    print(f" Source Stream   : {stream_url}")
-    print(f" Target Duration : {total_seconds} seconds")
-    print(f" Capture Rate    : 1 frame every {interval_seconds}s (approx {int(total_seconds / interval_seconds)} frames)")
-    print(f" Save Directory  : {out_path.resolve()}")
-    print("=" * 65)
-    print("Connecting to RTSP stream, please wait...")
+    print("=" * 70)
+    print(" 📹 Medanta Video Frame Extraction Tool (1 FPS Sampling)")
+    print("=" * 70)
+    print(f" Source Video   : {video_path}")
+    print(f" Sampling Rate  : 1 frame every {interval_seconds:.1f}s (1 FPS)")
+    print(f" Output Folder  : {out_dir.resolve()}")
+    print("=" * 70)
 
-    cap = cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG)
+    if not video_path.exists():
+        print(f"\n❌ ERROR: Video file not found: {video_path}")
+        print(f"Available videos in '{video_dir.resolve()}':")
+        if video_dir.exists():
+            for f in sorted(video_dir.glob("*.mp4")):
+                print(f"   • {f.name}")
+        else:
+            print(f"   (Folder '{video_dir.name}' does not exist)")
+        return 0
+
+    cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        print(f"❌ ERROR: Unable to open RTSP stream at: {stream_url}")
-        print("Please check if the camera is online and network is reachable.")
+        print(f"\n❌ ERROR: OpenCV could not open video: {video_path}")
         return 0
 
-    # Read a test frame to ensure stream is active and get resolution
-    ret, test_frame = cap.read()
-    if not ret or test_frame is None:
-        print("❌ ERROR: Stream opened but failed to retrieve initial frame.")
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    duration_sec = total_frames / fps if fps > 0 else 0.0
+
+    print(f" Resolution     : {w}x{h}")
+    print(f" Frame Count    : {total_frames} frames (~{duration_sec:.1f}s at {fps:.1f} FPS)")
+
+    if total_frames <= 0:
+        print("❌ ERROR: Video has 0 reported frames.")
         cap.release()
         return 0
 
-    h, w = test_frame.shape[:2]
-    print(f"✅ Stream connected successfully! Resolution: {w}x{h}")
-    print("Starting capture session (press Ctrl+C to stop early)...\n")
+    # 1 FPS: Calculate target frame index for every 1.0 second of video
+    step_frames = max(1, int(round(fps * interval_seconds)))
+    target_indices = [idx for idx in range(0, total_frames, step_frames)]
+    target_set = set(target_indices)
+    total_target = len(target_indices)
 
-    start_time = time.time()
-    last_capture_time = 0.0
+    print(f" Target Frames  : {total_target} frames (1 frame every {step_frames} frames)")
+    print(" Extracting samples, please wait...\n")
+
+    video_stem = video_path.stem
     saved_count = 0
+    current_frame_idx = 0
 
-    try:
-        while True:
-            current_time = time.time()
-            elapsed = current_time - start_time
+    while True:
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            break
 
-            if elapsed >= total_seconds:
-                print(f"\n⏱️ Reached duration limit ({total_seconds}s).")
-                break
+        if current_frame_idx in target_set:
+            saved_count += 1
+            time_pos = current_frame_idx / fps if fps > 0 else 0.0
+            second_mark = int(round(time_pos))
+            filename = f"{video_stem}_sec_{second_mark:03d}s.jpg"
+            file_path = out_dir / filename
 
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                # Brief sleep before retrying to prevent busy waiting if packets drop
-                time.sleep(0.05)
-                continue
+            # Save as high-quality JPEG (95% quality)
+            cv2.imwrite(str(file_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
 
-            # Check if 1 second has elapsed since last saved frame
-            if (current_time - last_capture_time) >= interval_seconds:
-                saved_count += 1
-                now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
-                filename = f"{prefix}_{saved_count:04d}_{now_str}.jpg"
-                file_path = out_path / filename
+            percent = (saved_count / total_target) * 100
+            print(f" [{saved_count:03d}/{total_target}] Saved: {filename} (at {time_pos:.1f}s, {percent:.0f}%)")
 
-                # Save as high-quality JPEG
-                cv2.imwrite(str(file_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                last_capture_time = current_time
+        current_frame_idx += 1
 
-                percent = (elapsed / total_seconds) * 100
-                print(f" [{saved_count:03d}] Saved: {filename} | Elapsed: {int(elapsed)}s/{total_seconds}s ({percent:.1f}%)")
+    cap.release()
 
-    except KeyboardInterrupt:
-        print("\n⚠️ Capture stopped manually by user.")
-    finally:
-        cap.release()
-
-    print("\n" + "=" * 65)
-    print(f"🎉 Capture Completed! Saved {saved_count} frames to:")
-    print(f"   {out_path.resolve()}")
-    print("=" * 65)
+    print("\n" + "=" * 70)
+    print(f"🎉 Success! Extracted {saved_count} frames at 1 FPS from '{video_name}'")
+    print(f"📁 Destination Folder: {out_dir.resolve()}")
+    print("=" * 70)
     return saved_count
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description="Capture frames from RTSP stream for model dataset training.")
-    parser.add_argument('--stream', type=str, default=DEFAULT_RTSP_URL, help="RTSP stream URL (default: recep1)")
-    parser.add_argument('--duration', type=int, default=200, help="Total capture time in seconds (default: 200)")
-    parser.add_argument('--interval', type=float, default=1.0, help="Interval in seconds between frames (default: 1.0)")
-    parser.add_argument('--output', type=str, default=str(DEFAULT_OUTPUT_DIR), help="Output folder for images")
-    parser.add_argument('--prefix', type=str, default='sample', help="Prefix for image filenames")
-
-    args = parser.parse_args()
-    capture_stream_samples(
-        stream_url=args.stream,
-        total_seconds=args.duration,
-        interval_seconds=args.interval,
-        output_dir=args.output,
-        prefix=args.prefix
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Extract 1 FPS frame samples from Medanta video for AnyLabeling.")
+    parser.add_argument(
+        "--video",
+        type=str,
+        default=VIDEO_NAME,
+        help=f"Video file name inside video_samples_medanta (default: {VIDEO_NAME})",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=INTERVAL_SECONDS,
+        help=f"Sampling interval in seconds (default: {INTERVAL_SECONDS}s = 1 FPS)",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=str(DEFAULT_OUTPUT_DIR),
+        help="Custom output folder path",
     )
 
+    args = parser.parse_args()
+    extract_video_samples(
+        video_name=args.video,
+        interval_seconds=args.interval,
+        output_dir=pathlib.Path(args.output),
+    )

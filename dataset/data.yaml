@@ -1,4 +1,4 @@
-# Medanta Hospital Counter & Phone Monitoring Dataset
+# Unified Medanta Hospital 5-Class Detection Dataset
 path: /content/dataset
 train: images/train
 val: images/val
@@ -6,5 +6,6 @@ val: images/val
 names:
   0: using_phone
   1: not_using_phone
-  2: table_phone
-  3: cash_machine
+  2: mobile
+  3: table_phone
+  4: cash_machine
