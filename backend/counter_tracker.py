@@ -129,6 +129,11 @@ PHONE_DETECTION_IMGSZ = int(os.environ.get('PHONE_DETECTION_IMGSZ', '1280' if 'c
 PHONE_SCAN_INTERVAL = max(1, int(os.environ.get('PHONE_SCAN_INTERVAL', '4' if 'cuda' in str(DEVICE) else '10')))
 PERSON_SCAN_INTERVAL = max(1, int(os.environ.get('PERSON_SCAN_INTERVAL', '1' if 'cuda' in str(DEVICE) else '3')))
 ANGER_SCAN_INTERVAL = max(1, int(os.environ.get('ANGER_SCAN_INTERVAL', '6' if 'cuda' in str(DEVICE) else '12')))
+# Stage-2 binary crop verifier (yolo11n-cls gatekeeper) + multi-frame confirmation
+PHONE_VERIFIER_MODEL_FILE = os.environ.get('PHONE_VERIFIER_MODEL_FILE', 'phone_verifier.pt')
+PHONE_VERIFIER_THRESHOLD = float(os.environ.get('PHONE_VERIFIER_THRESHOLD', '0.65'))
+PHONE_VERIFIER_IMGSZ = int(os.environ.get('PHONE_VERIFIER_IMGSZ', '224'))
+PHONE_STREAK_REQUIRED = max(1, int(os.environ.get('PHONE_STREAK_REQUIRED', '2')))
 
 # ── Customer Anger & Agitation Detection Configuration ────────────────────────
 # Restrict emotion detection strictly to customer queue zone (True)
@@ -663,29 +668,40 @@ class Store:
                 'total_events': tot_events
             }
 
-    def get_events(self, limit=100, counter_id=None, severity=None, time_range='today', category=None):
+    def get_events(self, limit=100, counter_id=None, severity=None, time_range='today', category=None, offset=0, return_total=False):
         with self.lock:
             cur = self.db.cursor()
             start_ts, end_ts = _get_time_window(time_range)
-            query = 'SELECT id, timestamp, counter_id, counter_name, event_type, severity, queue_length, avg_wait_seconds, staff_present, unattended_seconds, details, (photo IS NOT NULL), (crop_photo IS NOT NULL) FROM counter_events WHERE timestamp >= ? AND timestamp <= ?'
+            where_clauses = ['timestamp >= ? AND timestamp <= ?']
             params = [start_ts, end_ts]
             if counter_id and counter_id != 'all':
-                query += ' AND counter_id = ?'
+                where_clauses.append('counter_id = ?')
                 params.append(counter_id)
             if severity and severity != 'all':
-                query += ' AND severity = ?'
+                where_clauses.append('severity = ?')
                 params.append(severity)
             if category and category != 'all':
                 if category == 'queue':
-                    query += " AND event_type IN ('high_queue', 'unattended_alert')"
+                    where_clauses.append("event_type IN ('high_queue', 'unattended_alert')")
                 elif category == 'mobile':
-                    query += " AND event_type LIKE '%phone%'"
+                    where_clauses.append("event_type LIKE '%phone%'")
                 elif category == 'anger':
-                    query += " AND event_type IN ('anger_detected', 'customer_agitation', 'customer_anger')"
-            query += ' ORDER BY timestamp DESC LIMIT ?'
-            params.append(limit)
+                    where_clauses.append("event_type IN ('anger_detected', 'customer_agitation', 'customer_anger')")
 
-            cur.execute(query, params)
+            where_sql = ' AND '.join(where_clauses)
+            total = None
+            if return_total:
+                cur.execute(f'SELECT count(*) FROM counter_events WHERE {where_sql}', params)
+                row_cnt = cur.fetchone()
+                total = int(row_cnt[0]) if row_cnt else 0
+
+            query = (
+                'SELECT id, timestamp, counter_id, counter_name, event_type, severity, '
+                'queue_length, avg_wait_seconds, staff_present, unattended_seconds, details, '
+                '(photo IS NOT NULL), (crop_photo IS NOT NULL) '
+                f'FROM counter_events WHERE {where_sql} ORDER BY timestamp DESC LIMIT ? OFFSET ?'
+            )
+            cur.execute(query, params + [limit, offset])
             rows = cur.fetchall()
             events = []
             for r in rows:
@@ -707,6 +723,13 @@ class Store:
                     'photo_url': f'/api/events/{r[0]}/photo' if (len(r) > 11 and r[11]) else None,
                     'crop_url': f'/api/events/{r[0]}/crop' if (len(r) > 12 and r[12]) else None,
                 })
+            if return_total:
+                return {
+                    'events': events,
+                    'total': total,
+                    'limit': limit,
+                    'offset': offset,
+                }
             return events
 
     def get_event_category_counts(self, counter_id=None, time_range='today'):
@@ -972,6 +995,7 @@ class CounterWorker(threading.Thread):
         self.last_phone_alert_sent = 0
         self.frame_idx = 0
         self.active_phone_detections = []
+        self.phone_candidate_streaks = []
         self.phone_usage_active = False
         self.active_anger_detections = []
         self.last_anger_alert_sent = 0
@@ -1178,7 +1202,7 @@ class CounterWorker(threading.Thread):
                                     elif cls_id in mobile_set and pc_f >= MOBILE_OBJECT_CONFIDENCE_THRESHOLD:
                                         mobile_dets.append((pb, pc_f))
 
-                        fresh_phone_dets = []
+                        stage1_candidates = []
                         has_mobile_class = bool(mobile_set)
                         for pb, pc in using_dets:
                             # Multi-point zone check relative to staff zone
@@ -1218,7 +1242,53 @@ class CounterWorker(threading.Thread):
                                 for tr in self.tracks if tr.misses == 0
                             )
                             if overlaps_person:
+                                stage1_candidates.append((pb, pc))
+
+                        # Multi-frame confirmation (PHONE_STREAK_REQUIRED) + Stage-2 binary verifier gatekeeper
+                        streak_ttl = max(6.0, PHONE_SCAN_INTERVAL * 0.8)
+                        self.phone_candidate_streaks = [
+                            st for st in self.phone_candidate_streaks
+                            if (now - st['last']) <= streak_ttl
+                        ]
+                        updated_streaks = list(self.phone_candidate_streaks)
+                        fresh_phone_dets = []
+                        for pb, pc in stage1_candidates:
+                            matched_st = next(
+                                (st for st in updated_streaks if _boxes_overlap(pb, st['bbox'], min_iou=0.20, min_coverage=0.40)),
+                                None,
+                            )
+                            if matched_st is None:
+                                matched_st = {
+                                    'bbox': pb,
+                                    'hits': 1,
+                                    'last': now,
+                                    'verdict_ts': 0.0,
+                                    'verified': None,
+                                    'verdict_prob': None,
+                                }
+                                updated_streaks.append(matched_st)
+                            else:
+                                matched_st['bbox'] = pb
+                                matched_st['hits'] += 1
+                                matched_st['last'] = now
+
+                            if matched_st['hits'] < PHONE_STREAK_REQUIRED:
+                                continue
+
+                            approved = True
+                            if self.model_pool.phone_verifier is not None:
+                                if matched_st['verified'] is not None and (now - matched_st['verdict_ts']) < 1.5:
+                                    approved = matched_st['verified']
+                                else:
+                                    approved, vprob = self.model_pool.verify_phone_crop(frame, pb)
+                                    matched_st['verdict_ts'] = now
+                                    matched_st['verified'] = approved
+                                    matched_st['verdict_prob'] = vprob
+
+                            if approved:
                                 fresh_phone_dets.append((pb, pc, now))
+
+                        self.phone_candidate_streaks = updated_streaks
                         self.active_phone_detections = fresh_phone_dets
 
             if not run_phone_scan:
@@ -1761,6 +1831,40 @@ class ModelPool:
             self.phone_model = None
             print(f"Notice: {phone_model_path} not found, mobile phone detection disabled.")
 
+        # Stage-2 Binary Phone Verifier (optional gatekeeper model on triggered staff crops)
+        cfg_verifier = pathlib.Path(PHONE_VERIFIER_MODEL_FILE)
+        if cfg_verifier.is_absolute():
+            verifier_path = cfg_verifier
+        elif (MODELS / cfg_verifier).exists():
+            verifier_path = MODELS / cfg_verifier
+        elif (ROOT / cfg_verifier).exists():
+            verifier_path = ROOT / cfg_verifier
+        else:
+            verifier_path = MODELS / cfg_verifier
+
+        self.phone_verifier = None
+        self.phone_verifier_name = verifier_path.name
+        self.phone_verifier_true_idx = 1
+        if verifier_path.exists():
+            try:
+                self.phone_verifier = YOLO(str(verifier_path))
+                vnames = getattr(self.phone_verifier, 'names', {}) or {}
+                true_ids = [
+                    int(k) for k, v in vnames.items()
+                    if str(v).strip().lower() in ('true_phone', 'using_phone', 'phone')
+                ]
+                if true_ids:
+                    self.phone_verifier_true_idx = true_ids[0]
+                print(
+                    f"Stage-2 Phone Verifier loaded successfully! Model: {self.phone_verifier_name}, "
+                    f"Classes: {vnames}, True index: {self.phone_verifier_true_idx}"
+                )
+            except Exception as e:
+                self.phone_verifier = None
+                print(f"Notice: Failed to load Stage-2 Phone Verifier ({verifier_path}): {e}")
+        else:
+            print(f"Notice: Stage-2 Phone Verifier ({verifier_path}) not found; using Stage-1 + streak confirmation only.")
+
         # YuNet Face Detector & DDAMFN AffectNet-7 Emotion Model (thread-safe via self.face_lock)
         self.anger_detector = None
         if ENABLE_ANGER_DETECTION:
@@ -1805,6 +1909,29 @@ class ModelPool:
             self.face_detector = None
             self.fer_model = None
             print("Notice: Customer anger detection is disabled via configuration.")
+
+    def verify_phone_crop(self, frame, pb, pad=20):
+        """Run Stage-2 binary classifier on a padded person crop; returns (approved, true_prob)."""
+        if self.phone_verifier is None or frame is None:
+            return True, None
+        h, w = frame.shape[:2]
+        px1 = max(0, int(pb[0]) - pad)
+        py1 = max(0, int(pb[1]) - pad)
+        px2 = min(w, int(pb[2]) + pad)
+        py2 = min(h, int(pb[3]) + pad)
+        if (px2 - px1) < 24 or (py2 - py1) < 24:
+            return False, 0.0
+        crop = frame[py1:py2, px1:px2]
+        vres = self.phone_verifier.predict(
+            crop,
+            imgsz=PHONE_VERIFIER_IMGSZ,
+            verbose=False,
+            device=DEVICE,
+        )
+        if not vres or vres[0].probs is None:
+            return False, 0.0
+        true_prob = float(vres[0].probs.data[self.phone_verifier_true_idx])
+        return (true_prob >= PHONE_VERIFIER_THRESHOLD), true_prob
 
 
 # ── Server State & Manager ───────────────────────────────────────────────────
@@ -2154,12 +2281,22 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/events':
             qs = parse_qs(url.query)
-            limit = int(qs.get('limit', [100])[0])
+            limit = max(1, min(500, int(qs.get('limit', [100])[0])))
+            offset = max(0, int(qs.get('offset', [0])[0]))
+            paginated = qs.get('paginated', ['0'])[0].lower() in ('1', 'true', 'yes')
             cid = qs.get('counter_id', [None])[0]
             sev = qs.get('severity', [None])[0]
             cat = qs.get('category', [None])[0]
             tr = qs.get('time_range', ['today'])[0]
-            events = _SERVER.store.get_events(limit=limit, counter_id=cid, severity=sev, time_range=tr, category=cat)
+            events = _SERVER.store.get_events(
+                limit=limit,
+                counter_id=cid,
+                severity=sev,
+                time_range=tr,
+                category=cat,
+                offset=offset,
+                return_total=paginated,
+            )
             return self._json(200, events)
 
         if path == '/api/event_counts':

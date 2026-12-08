@@ -19,6 +19,22 @@ function getIncidentCode(ev) {
   return `INC-${hex}`;
 }
 
+function getPaginationItems(currentPage, totalPages) {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, idx) => idx + 1);
+  }
+  const pages = [1];
+  const left = Math.max(2, currentPage - 1);
+  const right = Math.min(totalPages - 1, currentPage + 1);
+  if (left > 2) pages.push('...');
+  for (let p = left; p <= right; p += 1) {
+    pages.push(p);
+  }
+  if (right < totalPages - 1) pages.push('...');
+  pages.push(totalPages);
+  return pages;
+}
+
 export default function App() {
   const [state, setState] = useState(null);
   const [counters, setCounters] = useState([]);
@@ -26,6 +42,9 @@ export default function App() {
   const [timeRange, setTimeRange] = useState('today');
   const [trends, setTrends] = useState([]);
   const [events, setEvents] = useState([]);
+  const [eventsTotal, setEventsTotal] = useState(0);
+  const [eventPage, setEventPage] = useState(1);
+  const [eventsPerPage, setEventsPerPage] = useState(10);
   const [eventFilter, setEventFilter] = useState('all');
   const [activeEventCategory, setActiveEventCategory] = useState('all'); // 'all' | 'queue' | 'mobile' | 'anger'
   const [categoryCounts, setCategoryCounts] = useState({ all: 0, queue: 0, mobile: 0, anger: 0 });
@@ -92,17 +111,37 @@ export default function App() {
     }
   };
 
-  // Fetch events periodically with category tab filter
-  const fetchEvents = async (cid, tr, cat) => {
+  // Fetch paginated events with category & counter filters
+  const fetchEvents = async (cid, tr, cat, page, perPage, filterCid) => {
     try {
       const targetCid = cid || selectedCounterId || 'all';
+      const targetFilter = filterCid !== undefined ? filterCid : eventFilter;
+      if (targetCid !== 'all' && targetFilter !== 'all' && targetCid !== targetFilter) {
+        setEvents([]);
+        setEventsTotal(0);
+        return;
+      }
+      const effectiveCid = targetFilter !== 'all' ? targetFilter : targetCid;
       const targetTr = tr || timeRange || 'today';
       const targetCat = cat !== undefined ? cat : activeEventCategory;
+      const safeLimit = Math.max(1, Number(perPage ?? eventsPerPage) || 10);
+      const safePage = Math.max(1, Number(page ?? eventPage) || 1);
+      const offset = (safePage - 1) * safeLimit;
       const catParam = targetCat && targetCat !== 'all' ? `&category=${targetCat}` : '';
-      const res = await fetch(`${API_BASE}/api/events?counter_id=${targetCid}&limit=100&time_range=${targetTr}${catParam}`);
+      const res = await fetch(
+        `${API_BASE}/api/events?counter_id=${effectiveCid}&limit=${safeLimit}&offset=${offset}&paginated=1&time_range=${targetTr}${catParam}`
+      );
       if (res.ok) {
         const data = await res.json();
-        setEvents(data);
+        const rows = Array.isArray(data) ? data : (data.events || []);
+        const total = Array.isArray(data) ? rows.length : (data.total ?? rows.length);
+        const maxPage = Math.max(1, Math.ceil(total / safeLimit));
+        if (safePage > maxPage) {
+          setEventPage(maxPage);
+          return;
+        }
+        setEvents(rows);
+        setEventsTotal(total);
       }
     } catch (e) {
       console.error("Failed to fetch events:", e);
@@ -127,17 +166,24 @@ export default function App() {
   useEffect(() => {
     fetchState();
     fetchTrends(selectedCounterId, timeRange);
-    fetchEvents(selectedCounterId, timeRange, activeEventCategory);
     fetchCategoryCounts(selectedCounterId, timeRange);
 
     const interval = setInterval(() => {
       fetchState();
       fetchTrends(selectedCounterId, timeRange);
-      fetchEvents(selectedCounterId, timeRange, activeEventCategory);
       fetchCategoryCounts(selectedCounterId, timeRange);
     }, 2500);
     return () => clearInterval(interval);
-  }, [selectedCounterId, timeRange, activeEventCategory]);
+  }, [selectedCounterId, timeRange]);
+
+  useEffect(() => {
+    fetchEvents(selectedCounterId, timeRange, activeEventCategory, eventPage, eventsPerPage, eventFilter);
+
+    const interval = setInterval(() => {
+      fetchEvents(selectedCounterId, timeRange, activeEventCategory, eventPage, eventsPerPage, eventFilter);
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [selectedCounterId, timeRange, activeEventCategory, eventPage, eventsPerPage, eventFilter]);
 
   const selectedCounter = (selectedCounterId === 'all' ? counters[0] : counters.find(c => c.id === selectedCounterId)) || counters[0] || {
     id: 'recep1',
@@ -239,6 +285,8 @@ export default function App() {
       const res = await fetch(`${API_BASE}/api/events`, { method: 'DELETE' });
       if (res.ok) {
         setEvents([]);
+        setEventsTotal(0);
+        setEventPage(1);
         setCategoryCounts({ all: 0, queue: 0, mobile: 0, anger: 0 });
         setClearStatus('✅ Cleared!');
         setTimeout(() => setClearStatus(''), 2500);
@@ -383,7 +431,10 @@ export default function App() {
             <select
               className="campus-select"
               value={timeRange}
-              onChange={(e) => setTimeRange(e.target.value)}
+              onChange={(e) => {
+                setTimeRange(e.target.value);
+                setEventPage(1);
+              }}
               title="Filter by shift or historical evidence"
             >
               <option value="today">Today (Live Shift)</option>
@@ -398,7 +449,10 @@ export default function App() {
             <select
               className="campus-select"
               value={selectedCounterId}
-              onChange={(e) => setSelectedCounterId(e.target.value)}
+              onChange={(e) => {
+                setSelectedCounterId(e.target.value);
+                setEventPage(1);
+              }}
               title="Switch focused counter camera & trend"
             >
               <option value="all">All Counters (Campus Overview)</option>
@@ -815,7 +869,10 @@ export default function App() {
                   <tr
                     key={c.id}
                     className={isSelected ? 'is-selected' : ''}
-                    onClick={() => setSelectedCounterId(c.id)}
+                    onClick={() => {
+                      setSelectedCounterId(c.id);
+                      setEventPage(1);
+                    }}
                     title="Click to view live stream & trend for this counter"
                   >
                     <td>
@@ -1024,10 +1081,13 @@ export default function App() {
               <span style={{ color: '#64748b', fontWeight: 600 }}>Filter:</span>
               <select
                 value={eventFilter}
-                onChange={(e) => setEventFilter(e.target.value)}
+                onChange={(e) => {
+                  setEventFilter(e.target.value);
+                  setEventPage(1);
+                }}
                 style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12, background: 'white', fontWeight: 600, color: '#1e293b' }}
               >
-                <option value="all">All Counters ({events.length})</option>
+                <option value="all">All Counters ({categoryCounts.all ?? eventsTotal})</option>
                 {counters.map(c => (
                   <option key={c.id} value={c.id}>{c.name}</option>
                 ))}
@@ -1054,34 +1114,24 @@ export default function App() {
         </div>
         {/* Incident Category Tabs Bar */}
         <div className="incident-tabs-bar">
-          <button
-            type="button"
-            className={`incident-tab ${activeEventCategory === 'all' ? 'active' : ''}`}
-            onClick={() => setActiveEventCategory('all')}
-          >
-            📑 All Incidents ({categoryCounts.all || events.length})
-          </button>
-          <button
-            type="button"
-            className={`incident-tab ${activeEventCategory === 'queue' ? 'active' : ''}`}
-            onClick={() => setActiveEventCategory('queue')}
-          >
-            👥 Queue &amp; Overcrowding ({categoryCounts.queue || 0})
-          </button>
-          <button
-            type="button"
-            className={`incident-tab ${activeEventCategory === 'mobile' ? 'active' : ''}`}
-            onClick={() => setActiveEventCategory('mobile')}
-          >
-            📱 Mobile Phone Usage ({categoryCounts.mobile || 0})
-          </button>
-          <button
-            type="button"
-            className={`incident-tab ${activeEventCategory === 'anger' ? 'active' : ''}`}
-            onClick={() => setActiveEventCategory('anger')}
-          >
-            😡 Customer Agitation &amp; Anger ({categoryCounts.anger || 0})
-          </button>
+          {[
+            { id: 'all', label: `📑 All Incidents (${categoryCounts.all ?? eventsTotal})` },
+            { id: 'queue', label: `👥 Queue & Overcrowding (${categoryCounts.queue || 0})` },
+            { id: 'mobile', label: `📱 Mobile Phone Usage (${categoryCounts.mobile || 0})` },
+            { id: 'anger', label: `😡 Customer Agitation & Anger (${categoryCounts.anger || 0})` },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              className={`incident-tab ${activeEventCategory === tab.id ? 'active' : ''}`}
+              onClick={() => {
+                setActiveEventCategory(tab.id);
+                setEventPage(1);
+              }}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
         <table className="events-table">
           <thead>
@@ -1095,16 +1145,14 @@ export default function App() {
             </tr>
           </thead>
           <tbody>
-            {events.filter(ev => eventFilter === 'all' || ev.counter_id === eventFilter).length === 0 ? (
+            {events.length === 0 ? (
               <tr>
                 <td colSpan="6" style={{ textAlign: 'center', color: '#94a3b8', padding: 18 }}>
                   No recent alert events logged. All counters operating normally.
                 </td>
               </tr>
             ) : (
-              events
-                .filter(ev => eventFilter === 'all' || ev.counter_id === eventFilter)
-                .map((ev) => (
+              events.map((ev) => (
                 <tr key={ev.id}>
                   <td style={{ fontFamily: 'monospace', fontSize: 12, whiteSpace: 'nowrap' }}>
                     {timeRange !== 'today' && ev.date ? `${ev.date} ` : ''}{new Date(ev.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -1210,6 +1258,70 @@ export default function App() {
             )}
           </tbody>
         </table>
+        {(() => {
+          const totalPages = Math.max(1, Math.ceil(eventsTotal / eventsPerPage));
+          const safePage = Math.min(eventPage, totalPages);
+          const startIdx = eventsTotal === 0 ? 0 : (safePage - 1) * eventsPerPage + 1;
+          const endIdx = eventsTotal === 0 ? 0 : Math.min(eventsTotal, (safePage - 1) * eventsPerPage + events.length);
+          const pageItems = getPaginationItems(safePage, totalPages);
+          return (
+            <div className="events-pagination">
+              <div className="events-pagination-info">
+                {eventsTotal === 0
+                  ? 'Showing 0 of 0 events'
+                  : `Showing ${startIdx}–${endIdx} of ${eventsTotal} events`}
+              </div>
+              <div className="events-pagination-controls">
+                <label className="events-page-size">
+                  <span>Rows per page:</span>
+                  <select
+                    value={eventsPerPage}
+                    onChange={(e) => {
+                      setEventsPerPage(Number(e.target.value));
+                      setEventPage(1);
+                    }}
+                  >
+                    {[10, 20, 50, 100].map((size) => (
+                      <option key={size} value={size}>{size}</option>
+                    ))}
+                  </select>
+                </label>
+                <div className="events-page-buttons">
+                  <button
+                    type="button"
+                    className="events-page-btn"
+                    onClick={() => setEventPage((p) => Math.max(1, p - 1))}
+                    disabled={safePage <= 1 || eventsTotal === 0}
+                  >
+                    Prev
+                  </button>
+                  {pageItems.map((item, idx) =>
+                    item === '...' ? (
+                      <span key={`ellipsis-${idx}`} className="events-page-ellipsis">…</span>
+                    ) : (
+                      <button
+                        key={item}
+                        type="button"
+                        className={`events-page-btn ${safePage === item ? 'active' : ''}`}
+                        onClick={() => setEventPage(item)}
+                      >
+                        {item}
+                      </button>
+                    )
+                  )}
+                  <button
+                    type="button"
+                    className="events-page-btn"
+                    onClick={() => setEventPage((p) => Math.min(totalPages, p + 1))}
+                    disabled={safePage >= totalPages || eventsTotal === 0}
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
       {/* ── "LITTLE BIG SCREEN" ZONE SETUP MODAL ── */}
