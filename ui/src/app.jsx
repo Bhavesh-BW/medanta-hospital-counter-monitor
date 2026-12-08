@@ -55,6 +55,11 @@ export default function App() {
   const [bigScreenCounter, setBigScreenCounter] = useState(null);
   const [activeZoneType, setActiveZoneType] = useState('staff_zone');
   const [isAddCounterOpen, setIsAddCounterOpen] = useState(false);
+  const [isManageCamerasOpen, setIsManageCamerasOpen] = useState(false);
+  const [editingCameraId, setEditingCameraId] = useState(null);
+  const [editCameraForm, setEditCameraForm] = useState(null);
+  const [cameraActionStatus, setCameraActionStatus] = useState('');
+  const [isSavingCamera, setIsSavingCamera] = useState(false);
   const [viewMode, setViewMode] = useState('single'); // 'single' (focused selected counter) | 'grid' (all side-by-side)
   const [isStreamPlaying, setIsStreamPlaying] = useState(true);
   const [trendViewMode, setTrendViewMode] = useState('rolling'); // 'rolling' | 'hourly'
@@ -326,10 +331,85 @@ export default function App() {
         });
         fetchState();
       } else {
-        alert("Failed to add counter.");
+        const errData = await res.json().catch(() => ({}));
+        alert(errData.error || "Failed to add counter.");
       }
     } catch (err) {
       alert("Error adding counter: " + err.message);
+    }
+  };
+
+  const openEditCamera = (counter) => {
+    setEditingCameraId(counter.id);
+    setEditCameraForm({
+      id: counter.id,
+      name: counter.name || '',
+      stream: counter.stream || '',
+      capacity_threshold: counter.capacity_threshold ?? 5,
+    });
+    setCameraActionStatus('');
+  };
+
+  const handleUpdateCamera = async (e) => {
+    e.preventDefault();
+    if (!editingCameraId || !editCameraForm || isSavingCamera) return;
+    setIsSavingCamera(true);
+    setCameraActionStatus('Saving camera settings...');
+    try {
+      const payload = {
+        name: editCameraForm.name.trim(),
+        stream: editCameraForm.stream.trim(),
+        capacity_threshold: Math.max(1, parseInt(editCameraForm.capacity_threshold, 10) || 5),
+      };
+      const res = await fetch(`${API_BASE}/api/counters/${editingCameraId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success !== false) {
+        const updated = data.counter || payload;
+        setCounters((prev) => prev.map((c) => (c.id === editingCameraId ? { ...c, ...updated } : c)));
+        setEditingCameraId(null);
+        setEditCameraForm(null);
+        setCameraActionStatus('✅ Camera updated!');
+        fetchState();
+        setTimeout(() => setCameraActionStatus(''), 2500);
+      } else {
+        setCameraActionStatus(`❌ ${data.message || 'Failed to update camera'}`);
+      }
+    } catch (err) {
+      setCameraActionStatus('❌ Error: ' + err.message);
+    } finally {
+      setIsSavingCamera(false);
+    }
+  };
+
+  const handleDeleteCamera = async (counter) => {
+    if (!window.confirm(`Remove camera "${counter.name}" (${counter.id}) from monitoring?`)) return;
+    setCameraActionStatus('Removing camera...');
+    try {
+      const res = await fetch(`${API_BASE}/api/counters/${counter.id}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        const remaining = counters.filter((c) => c.id !== counter.id);
+        setCounters(remaining);
+        if (editingCameraId === counter.id) {
+          setEditingCameraId(null);
+          setEditCameraForm(null);
+        }
+        if (selectedCounterId === counter.id) {
+          setSelectedCounterId(remaining[0]?.id || 'all');
+        }
+        setCameraActionStatus('✅ Camera removed!');
+        fetchState();
+        setTimeout(() => setCameraActionStatus(''), 2500);
+      } else {
+        setCameraActionStatus('❌ Failed to remove camera');
+      }
+    } catch (err) {
+      setCameraActionStatus('❌ Error: ' + err.message);
     }
   };
 
@@ -466,6 +546,20 @@ export default function App() {
           <div className="live-badge">
             <span className="live-dot"></span> Live
           </div>
+          <button
+            type="button"
+            className="btn-manage-cameras"
+            onClick={() => {
+              setCameraActionStatus('');
+              setEditingCameraId(null);
+              setEditCameraForm(null);
+              setIsManageCamerasOpen(true);
+            }}
+            title="Edit, configure, or remove counter cameras"
+          >
+            <span className="manage-cam-icon">📷</span>
+            <span>Manage<br />Cameras</span>
+          </button>
           <button className="btn btn-primary" onClick={() => setIsAddCounterOpen(true)}>
             + Add New Counter
           </button>
@@ -1337,6 +1431,216 @@ export default function App() {
           onClose={() => setBigScreenCounter(null)}
           saveStatus={saveStatus}
         />
+      )}
+
+      {/* ── "MANAGE CAMERAS" MODAL ── */}
+      {isManageCamerasOpen && !editCameraForm && (
+        <div className="modal-backdrop">
+          <div className="modal-dialog-large" style={{ maxWidth: 820, maxHeight: '88vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            <div className="modal-header-large" style={{ alignItems: 'flex-start', padding: '20px 24px 16px' }}>
+              <div>
+                <h2 style={{ fontSize: 20, fontWeight: 800, color: '#0f172a', margin: 0, lineHeight: 1.2 }}>
+                  Manage Counter Cameras
+                </h2>
+                <p style={{ margin: '5px 0 0', fontSize: 13.5, color: '#64748b', fontWeight: 500 }}>
+                  Edit counter names, RTSP URLs, or queue thresholds without losing zone calibrations
+                </p>
+              </div>
+              <button
+                type="button"
+                className="manage-cam-close-x"
+                onClick={() => {
+                  setIsManageCamerasOpen(false);
+                  setEditingCameraId(null);
+                  setEditCameraForm(null);
+                }}
+                aria-label="Close modal"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={{ padding: '20px 24px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
+              {cameraActionStatus && (
+                <div className={`cam-status-banner ${cameraActionStatus.includes('❌') ? 'error' : 'ok'}`}>
+                  {cameraActionStatus}
+                </div>
+              )}
+              {counters.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: 32, color: '#64748b', fontSize: 13.5 }}>
+                  No cameras configured yet. Click <strong>+ Add New Counter</strong> below to add one.
+                </div>
+              ) : (
+                counters.map((c) => {
+                  const w = state?.workers?.[c.id] || {};
+                  const isOnline = Boolean(w.has_stream) && !w.error;
+                  return (
+                    <div key={c.id} className="manage-cam-card">
+                      <div className="manage-cam-row">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 800, fontSize: 16, color: '#0f172a' }}>{c.name}</span>
+                            <span className="cam-id-chip">{c.id}</span>
+                            <span className="cam-target-pill">Queue Limit: {c.capacity_threshold ?? 5}</span>
+                            <span className={`cam-health-pill ${isOnline ? 'online' : 'offline'}`}>
+                              ● {isOnline ? 'ONLINE' : 'OFFLINE'}
+                            </span>
+                          </div>
+                          <div className="cam-stream-line">
+                            {c.stream}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="manage-cam-edit-btn"
+                            onClick={() => openEditCamera(c)}
+                          >
+                            <span>✏️</span>
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="manage-cam-delete-btn"
+                            onClick={() => handleDeleteCamera(c)}
+                            title="Delete camera"
+                            aria-label={`Delete ${c.name}`}
+                          >
+                            🗑️
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="manage-cam-footer">
+              <button
+                type="button"
+                className="manage-cam-close-btn"
+                onClick={() => {
+                  setIsManageCamerasOpen(false);
+                  setEditingCameraId(null);
+                  setEditCameraForm(null);
+                }}
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ fontWeight: 700, padding: '9px 18px', borderRadius: 8 }}
+                onClick={() => {
+                  setIsManageCamerasOpen(false);
+                  setIsAddCounterOpen(true);
+                }}
+              >
+                + Add New Counter
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── "EDIT COUNTER" MODAL ── */}
+      {editingCameraId && editCameraForm && (
+        <div className="modal-backdrop">
+          <div className="modal-dialog-large" style={{ maxWidth: 520, overflow: 'hidden' }}>
+            <div className="modal-header-large" style={{ padding: '18px 24px' }}>
+              <h2 style={{ fontSize: 19, fontWeight: 800, color: '#0f172a', margin: 0 }}>
+                Edit Counter
+              </h2>
+              <button
+                type="button"
+                className="manage-cam-close-x"
+                onClick={() => {
+                  setEditingCameraId(null);
+                  setEditCameraForm(null);
+                }}
+                aria-label="Close edit modal"
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleUpdateCamera}>
+              <div style={{ padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+                {cameraActionStatus && cameraActionStatus.includes('❌') && (
+                  <div className="cam-status-banner error">
+                    {cameraActionStatus}
+                  </div>
+                )}
+                <div>
+                  <label className="form-label">Counter Name</label>
+                  <input
+                    className="form-input"
+                    placeholder="e.g. Main Reception 1"
+                    value={editCameraForm.name}
+                    onChange={(e) => setEditCameraForm({ ...editCameraForm, name: e.target.value })}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="form-label">Counter Slug / ID</label>
+                  <input
+                    className="form-input"
+                    value={editCameraForm.id}
+                    disabled
+                    style={{ background: '#f1f5f9', color: '#64748b', cursor: 'not-allowed' }}
+                  />
+                  <div style={{ fontSize: 12, color: '#64748b', marginTop: 5 }}>
+                    Counter ID is locked while editing to preserve zones and event history.
+                  </div>
+                </div>
+                <div>
+                  <label className="form-label">RTSP Stream Path or URL</label>
+                  <input
+                    className="form-input"
+                    placeholder="e.g. recep1 or rtsp://..."
+                    value={editCameraForm.stream}
+                    onChange={(e) => setEditCameraForm({ ...editCameraForm, stream: e.target.value })}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="form-label">Max Queue Capacity</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="50"
+                    className="form-input"
+                    value={editCameraForm.capacity_threshold}
+                    onChange={(e) => setEditCameraForm({ ...editCameraForm, capacity_threshold: e.target.value })}
+                  />
+                  <div style={{ fontSize: 12, color: '#64748b', marginTop: 5 }}>
+                    Queue threshold above which high-queue crowding alerts are triggered.
+                  </div>
+                </div>
+              </div>
+              <div className="manage-cam-footer">
+                <button
+                  type="button"
+                  className="manage-cam-close-btn"
+                  onClick={() => {
+                    setEditingCameraId(null);
+                    setEditCameraForm(null);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={isSavingCamera}
+                  style={{ fontWeight: 700, padding: '9px 18px', borderRadius: 8 }}
+                >
+                  {isSavingCamera ? 'Saving...' : '💾 Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* ── "+ ADD NEW COUNTER" MODAL ── */}

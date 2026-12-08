@@ -1036,10 +1036,14 @@ class CounterWorker(threading.Thread):
 
     def update_zones(self, new_config):
         with self.lock:
+            if 'name' in new_config:
+                self.config['name'] = str(new_config['name'])
             if 'staff_zone' in new_config:
                 self.staff_zone = new_config['staff_zone']
+                self.config['staff_zone'] = self.staff_zone
             if 'queue_zone' in new_config:
                 self.queue_zone = new_config['queue_zone']
+                self.config['queue_zone'] = self.queue_zone
             if 'capacity_threshold' in new_config:
                 self.capacity_threshold = int(new_config['capacity_threshold'])
             if 'unattended_seconds' in new_config:
@@ -2181,25 +2185,73 @@ class CounterServer:
             }
 
     def update_counter_zones(self, counter_id, new_zones):
+        old_worker_to_join = None
         with self.lock:
-            worker = self.workers.get(counter_id)
-            if not worker:
-                return False, "Counter not found"
-
-            worker.update_zones(new_zones)
-
             counters = self.store.get_counters()
             target = next((c for c in counters if c['id'] == counter_id), None)
-            if target:
-                target.update(new_zones)
-                self.store.save_counter(target)
+            if not target:
+                return False, "Counter not found", None
 
-            return True, "Zones updated successfully"
+            sanitized = dict(new_zones or {})
+            sanitized.pop('id', None)
+            sanitized.pop('active', None)
+
+            if 'name' in sanitized:
+                clean_name = str(sanitized['name']).strip()
+                if not clean_name:
+                    return False, "Counter name cannot be empty", None
+                sanitized['name'] = clean_name
+
+            if 'stream' in sanitized:
+                clean_stream = str(sanitized['stream']).strip()
+                if not clean_stream:
+                    return False, "RTSP stream path or URL cannot be empty", None
+                sanitized['stream'] = clean_stream
+
+            if 'capacity_threshold' in sanitized:
+                try:
+                    sanitized['capacity_threshold'] = max(1, int(sanitized['capacity_threshold']))
+                except (TypeError, ValueError):
+                    return False, "Max queue capacity must be a positive integer", None
+
+            old_stream = target.get('stream')
+            new_stream = sanitized.get('stream', old_stream)
+            stream_changed = bool(new_stream and new_stream != old_stream)
+
+            target.update(sanitized)
+            self.store.save_counter(target)
+
+            worker = self.workers.get(counter_id)
+            if stream_changed or worker is None:
+                if worker is not None:
+                    worker.stop()
+                    old_worker_to_join = worker
+                restarted = CounterWorker(target, self.store, self.model_pool)
+                self.workers[counter_id] = restarted
+                restarted.start()
+            else:
+                worker.update_zones(sanitized)
+
+        if old_worker_to_join is not None:
+            old_worker_to_join.join(timeout=2.0)
+
+        return True, "Counter configuration updated successfully", target
 
     def add_counter(self, config):
         with self.lock:
-            cid = config.get('id') or f"counter_{int(time.time())}"
+            cid = str(config.get('id') or f"counter_{int(time.time())}").strip()
+            name = str(config.get('name') or '').strip()
+            stream = str(config.get('stream') or '').strip()
+            if not cid or not name or not stream:
+                return False, {'error': 'Counter ID, name, and stream are required'}
+            if cid in self.workers:
+                return False, {'error': f"Counter ID '{cid}' already exists"}
+
+            config = dict(config)
             config['id'] = cid
+            config['name'] = name
+            config['stream'] = stream
+            config['active'] = True
             if 'staff_zone' not in config:
                 config['staff_zone'] = [[0.45, 0.20], [0.85, 0.20], [0.85, 0.70], [0.45, 0.70]]
             if 'queue_zone' not in config:
@@ -2451,8 +2503,11 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/api/counters/'):
             parts = path.split('/')
             cid = parts[3]
-            success, msg = _SERVER.update_counter_zones(cid, payload)
-            return self._json(200 if success else 400, {'success': success, 'message': msg})
+            success, msg, updated_counter = _SERVER.update_counter_zones(cid, payload)
+            return self._json(
+                200 if success else 400,
+                {'success': success, 'message': msg, 'counter': updated_counter},
+            )
 
         return self._json(404, {'error': 'Endpoint not found'})
 
