@@ -2,6 +2,53 @@ import React, { useState, useEffect, useRef } from 'react';
 
 const API_BASE = window.location.origin.includes(':8196') ? 'http://127.0.0.1:8195' : '';
 
+function LiveVideo({ streamId }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!streamId) return undefined;
+    let pc;
+    let closed = false;
+    const start = async () => {
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.ontrack = (event) => {
+        const el = ref.current;
+        if (!el) return;
+        el.srcObject = event.streams[0];
+        el.play().catch(() => {});
+      };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        const done = () => {
+          if (pc.iceGatheringState === 'complete') {
+            pc.removeEventListener('icegatheringstatechange', done);
+            resolve();
+          }
+        };
+        pc.addEventListener('icegatheringstatechange', done);
+        setTimeout(resolve, 1500);
+      });
+      if (closed) return;
+      const res = await fetch(`${API_BASE}/api/webrtc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sdp: pc.localDescription.sdp, type: 'offer', stream: streamId }),
+      });
+      const answer = await res.json();
+      if (closed || !res.ok || !answer.sdp) return;
+      await pc.setRemoteDescription(answer);
+    };
+    start().catch(() => {});
+    return () => {
+      closed = true;
+      if (pc) pc.close();
+    };
+  }, [streamId]);
+  return <video ref={ref} className="feed-img" autoPlay muted playsInline />;
+}
+
 function extractConfidence(details) {
   if (!details) return '68.5% Match';
   const m = details.match(/Confidence:\s*(\d+)%/i);
@@ -22,7 +69,7 @@ function getIncidentCode(ev) {
 export default function App() {
   const [state, setState] = useState(null);
   const [counters, setCounters] = useState([]);
-  const [selectedCounterId, setSelectedCounterId] = useState('recep1');
+  const [selectedCounterId, setSelectedCounterId] = useState('all');
   const [timeRange, setTimeRange] = useState('today');
   const [trends, setTrends] = useState([]);
   const [events, setEvents] = useState([]);
@@ -139,16 +186,7 @@ export default function App() {
     return () => clearInterval(interval);
   }, [selectedCounterId, timeRange, activeEventCategory]);
 
-  const selectedCounter = (selectedCounterId === 'all' ? counters[0] : counters.find(c => c.id === selectedCounterId)) || counters[0] || {
-    id: 'recep1',
-    name: 'Main Reception 1',
-    stream: 'recep1',
-    capacity_threshold: 5,
-    unattended_seconds: 60,
-    service_time_mins: 2.5,
-    staff_zone: [[0.42, 0.15], [0.88, 0.15], [0.88, 0.70], [0.42, 0.70]],
-    queue_zone: [[0.05, 0.28], [0.40, 0.28], [0.40, 0.95], [0.05, 0.95]],
-  };
+  const selectedCounter = (selectedCounterId === 'all' ? counters[0] : counters.find(c => c.id === selectedCounterId)) || counters[0] || null;
 
   const openBigScreen = (counter) => {
     setBigScreenCounter({
@@ -327,17 +365,21 @@ export default function App() {
   const maxHourlyWait = Math.max(10, ...(hourlyHours.map(h => h.avg_wait_mins || 0)));
   const peakHour = state?.hourly_rush?.peak_hour;
 
-  const selectedWorkerState = state?.workers?.[selectedCounter.id] || {};
+  const selectedWorkerState = state?.workers?.[selectedCounter?.id] || {};
   const isSelectedUnattended = selectedWorkerState.status === 'unattended';
 
   return (
     <div className="app-container">
       {/* ── TOP HEADER (Matching Screenshot) ── */}
       <header className="app-header">
-        <div className="header-title-group">
-          <h1>Cash Counter Monitoring Dashboard</h1>
-          <div className="header-subtitle">
-            Queue Management &nbsp;|&nbsp; Staff Presence &nbsp;|&nbsp; Service Efficiency &nbsp;|&nbsp; Crowd Monitoring
+        <div className="header-title-group brand">
+          <div className="brand-mark" aria-hidden="true">H</div>
+          <div>
+            <p className="brand-kicker">Fine Baking</p>
+            <h1>Harley's</h1>
+            <div className="header-subtitle">
+              Cash counter · queue, staff, and service
+            </div>
           </div>
         </div>
         <div className="header-actions">
@@ -434,7 +476,7 @@ export default function App() {
           <div>
             <div className="kpi-val">{activeKpis.current_queue_total} <span style={{ fontSize: 15 }}>people</span></div>
             <div className="kpi-label">{timeRange === 'today' ? 'Current Queue Length' : 'Avg. Queue Length'}</div>
-            <div className="kpi-sub blue">{selectedCounterId === 'all' ? 'Across all counters' : `${selectedCounter.name}`}</div>
+            <div className="kpi-sub blue">{selectedCounterId === 'all' ? 'Across all counters' : `${selectedCounter?.name || 'No counter'}`}</div>
           </div>
         </div>
 
@@ -481,8 +523,8 @@ export default function App() {
           <div className="panel-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 6 }}>
             <div>
               <h3 className="panel-title" style={{ margin: 0 }}>Queue Wait Time Trend</h3>
-              <div style={{ fontSize: 11.5, color: '#0284c7', fontWeight: 600, marginTop: 2 }}>
-                ● {selectedCounter.name} ({trendViewMode === 'rolling' ? 'Live Rolling Analysis' : 'Hourly Rush & Peak Timeline'})
+              <div style={{ fontSize: 11.5, color: '#d45770', fontWeight: 600, marginTop: 2 }}>
+                ● {selectedCounter?.name || 'No counter'} ({trendViewMode === 'rolling' ? 'Live Rolling Analysis' : 'Hourly Rush & Peak Timeline'})
               </div>
             </div>
             <div style={{ display: 'flex', gap: 4, background: '#f1f5f9', padding: 2, borderRadius: 6 }}>
@@ -492,7 +534,7 @@ export default function App() {
                 style={{
                   border: 'none',
                   background: trendViewMode === 'rolling' ? '#ffffff' : 'transparent',
-                  color: trendViewMode === 'rolling' ? '#0284c7' : '#64748b',
+                  color: trendViewMode === 'rolling' ? '#d45770' : '#64748b',
                   fontWeight: 700,
                   fontSize: 11,
                   padding: '3px 8px',
@@ -509,7 +551,7 @@ export default function App() {
                 style={{
                   border: 'none',
                   background: trendViewMode === 'hourly' ? '#ffffff' : 'transparent',
-                  color: trendViewMode === 'hourly' ? '#0284c7' : '#64748b',
+                  color: trendViewMode === 'hourly' ? '#d45770' : '#64748b',
                   fontWeight: 700,
                   fontSize: 11,
                   padding: '3px 8px',
@@ -528,8 +570,8 @@ export default function App() {
               <svg viewBox={`0 0 ${chartW} ${chartH}`} style={{ width: '100%', height: '100%', overflow: 'visible' }}>
                 <defs>
                   <linearGradient id="trendGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                    <stop offset="0%" stopColor="#0284c7" stopOpacity="0.35" />
-                    <stop offset="100%" stopColor="#0284c7" stopOpacity="0.02" />
+                    <stop offset="0%" stopColor="#d45770" stopOpacity="0.35" />
+                    <stop offset="100%" stopColor="#d45770" stopOpacity="0.02" />
                   </linearGradient>
                 </defs>
 
@@ -559,7 +601,7 @@ export default function App() {
                 {polylineStr && (
                   <polyline
                     fill="none"
-                    stroke="#0284c7"
+                    stroke="#d45770"
                     strokeWidth="2.5"
                     strokeLinejoin="round"
                     strokeLinecap="round"
@@ -574,7 +616,7 @@ export default function App() {
                     cx={pt.x}
                     cy={pt.y}
                     r={hoveredTrendPoint?.idx === i ? "5" : "2.5"}
-                    fill="#0284c7"
+                    fill="#d45770"
                     stroke="#ffffff"
                     strokeWidth="1.5"
                     style={{ cursor: 'pointer', transition: 'r 0.15s' }}
@@ -757,13 +799,13 @@ export default function App() {
                             style={{
                               width: 22,
                               height: `${barH}px`,
-                              background: isPeak ? '#f59e0b' : (h.is_busy ? '#fb923c' : '#0284c7'),
+                              background: isPeak ? '#f59e0b' : (h.is_busy ? '#fb923c' : '#d45770'),
                               borderRadius: '4px 4px 0 0',
                             }}
                             title={`Avg wait: ${h.avg_wait_mins}m, Max queue: ${h.max_queue}`}
                           />
                         </div>
-                        <div style={{ fontSize: 11, fontWeight: 700, color: isPeak ? '#b45309' : '#0284c7' }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: isPeak ? '#b45309' : '#d45770' }}>
                           {h.avg_wait_mins}m wait
                         </div>
                         <div style={{ fontSize: 10, color: '#64748b' }}>
@@ -808,7 +850,7 @@ export default function App() {
                 const estWait = w.est_wait_mins ?? 0;
                 const isUnattended = w.status === 'unattended';
                 const isOffShift = w.is_in_monitoring === false || w.status === 'closed';
-                const isSelected = c.id === selectedCounter.id;
+                const isSelected = c.id === selectedCounter?.id;
                 const staffCount = w.staff_count ?? (w.staff_present ? 1 : 0);
 
                 return (
@@ -819,7 +861,7 @@ export default function App() {
                     title="Click to view live stream & trend for this counter"
                   >
                     <td>
-                      <div style={{ fontWeight: 700, color: isSelected ? '#0284c7' : '#1e293b' }}>
+                      <div style={{ fontWeight: 700, color: isSelected ? '#d45770' : '#1e293b' }}>
                         {c.name}
                       </div>
                       <div style={{ fontSize: 10.5, color: '#94a3b8', display: 'flex', gap: 6, alignItems: 'center', marginTop: 1 }}>
@@ -889,15 +931,15 @@ export default function App() {
           <div className="panel-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <h3 className="panel-title" style={{ margin: 0 }}>Live Camera — Cash Counters</h3>
+                <h3 className="panel-title" style={{ margin: 0 }}>Live Camera</h3>
                 {selectedWorkerState.is_in_monitoring === false && (
                   <span style={{ fontSize: 10, fontWeight: 700, padding: '1px 6px', borderRadius: 4, background: '#f1f5f9', color: '#64748b' }}>
                     ⚪ Off-Shift
                   </span>
                 )}
               </div>
-              <div style={{ fontSize: 12, color: '#0284c7', fontWeight: 600, marginTop: 2 }}>
-                {selectedCounter.name} ({isStreamPlaying ? (selectedWorkerState.fps ? `${selectedWorkerState.fps} FPS` : 'Connecting...') : 'Paused'})
+              <div style={{ fontSize: 12, color: '#d45770', fontWeight: 600, marginTop: 2 }}>
+                {selectedCounter ? `${selectedCounter.name} (${isStreamPlaying ? (selectedWorkerState.fps ? `${selectedWorkerState.fps} FPS` : 'Connecting...') : 'Paused'})` : 'No counter configured'}
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -911,7 +953,7 @@ export default function App() {
               </button>
               <button
                 className="btn btn-secondary btn-sm"
-                onClick={() => openBigScreen(selectedCounter)}
+                onClick={() => selectedCounter && openBigScreen(selectedCounter)}
                 style={{ fontSize: 11.5, padding: '3px 9px' }}
               >
                 📐 Setup Zones
@@ -921,16 +963,12 @@ export default function App() {
 
           <div
             className={`feed-box-wrap ${isSelectedUnattended && isStreamPlaying ? 'is-unattended' : ''}`}
-            onClick={() => isStreamPlaying && openBigScreen(selectedCounter)}
+            onClick={() => isStreamPlaying && selectedCounter && openBigScreen(selectedCounter)}
             title={isStreamPlaying ? "Click to open Little Big Screen Zone Setup" : "Stream paused"}
           >
-            {isStreamPlaying ? (
+            {isStreamPlaying && selectedCounter ? (
               <>
-                <img
-                  className="feed-img"
-                  src={`${API_BASE}/devices/${selectedCounter.id}/stream.mjpg`}
-                  alt={selectedCounter.name}
-                />
+                <LiveVideo streamId={selectedCounter.id} />
 
                 <div className="feed-hover-overlay">
                   🔍 Click for Large Zone Setup
@@ -994,7 +1032,7 @@ export default function App() {
             <span>
               {selectedWorkerState.is_in_monitoring === false ? (
                 <span style={{ color: '#64748b', fontWeight: 600 }}>
-                  ⚪ Off-Shift ({selectedCounter.is_24_7 ? '24/7' : `${selectedCounter.monitoring_start || '09:00'} - ${selectedCounter.monitoring_end || '17:00'} IST`})
+                  ⚪ Off-Shift ({selectedCounter?.is_24_7 ? '24/7' : `${selectedCounter?.monitoring_start || '09:00'} - ${selectedCounter?.monitoring_end || '17:00'} IST`})
                 </span>
               ) : selectedWorkerState.staff_present ? (
                 <span style={{ color: '#16a34a', fontWeight: 700 }}>
@@ -1164,8 +1202,8 @@ export default function App() {
                         fontSize: 11,
                         fontWeight: 700,
                         textTransform: 'capitalize',
-                        background: ev.severity === 'high' ? '#fee2e2' : ev.severity === 'medium' ? '#fef3c7' : '#e0f2fe',
-                        color: ev.severity === 'high' ? '#dc2626' : ev.severity === 'medium' ? '#d97706' : '#0284c7',
+                        background: ev.severity === 'high' ? '#fee2e2' : ev.severity === 'medium' ? '#fef3c7' : '#f5d1d8',
+                        color: ev.severity === 'high' ? '#dc2626' : ev.severity === 'medium' ? '#d97706' : '#d45770',
                       }}
                     >
                       {ev.severity}
@@ -1241,7 +1279,7 @@ export default function App() {
                   <label className="form-label">Counter Name</label>
                   <input
                     className="form-input"
-                    placeholder="e.g. Pharmacy Counter 1 or OPD-3"
+                    placeholder="e.g. Harley's Counter Branch 1"
                     value={newCounterForm.name}
                     onChange={(e) => {
                       const name = e.target.value;
@@ -1258,7 +1296,7 @@ export default function App() {
                   <label className="form-label">Counter Slug / ID</label>
                   <input
                     className="form-input"
-                    placeholder="e.g. pharmacy_counter_1"
+                    placeholder="e.g. cash_counter"
                     value={newCounterForm.id}
                     onChange={(e) => setNewCounterForm({ ...newCounterForm, id: e.target.value })}
                     required
@@ -1268,13 +1306,13 @@ export default function App() {
                   <label className="form-label">RTSP Stream Path or URL</label>
                   <input
                     className="form-input"
-                    placeholder="e.g. recep1, emer_ns_counter, cathlab_ns_counter, or rtsp://..."
+                    placeholder="e.g. rtsp://124.123.89.162:31554/live/cash_counter_F"
                     value={newCounterForm.stream}
                     onChange={(e) => setNewCounterForm({ ...newCounterForm, stream: e.target.value })}
                     required
                   />
                   <div style={{ fontSize: 11, color: '#64748b', marginTop: 4 }}>
-                    Quick presets: <a href="#" onClick={(e) => { e.preventDefault(); setNewCounterForm({ ...newCounterForm, stream: 'cathlab_ns_counter', name: 'Cath Lab Counter' }); }}>cathlab_ns_counter</a>, <a href="#" onClick={(e) => { e.preventDefault(); setNewCounterForm({ ...newCounterForm, stream: 'emer_ns_counter', name: 'Emergency Counter' }); }}>emer_ns_counter</a>
+                    Example: Harley's counter on the packaging floor
                   </div>
                 </div>
                 <div>
@@ -1297,9 +1335,9 @@ export default function App() {
                       type="checkbox"
                       checked={Boolean(newCounterForm.is_24_7)}
                       onChange={(e) => setNewCounterForm({ ...newCounterForm, is_24_7: e.target.checked })}
-                      style={{ width: 16, height: 16, accentColor: '#0284c7' }}
+                      style={{ width: 16, height: 16, accentColor: '#d45770' }}
                     />
-                    <span>24/7 Continuous Monitoring (e.g. Emergency Desk)</span>
+                    <span>Open all day</span>
                   </label>
 
                   {!newCounterForm.is_24_7 && (
@@ -1836,7 +1874,7 @@ function LittleBigScreenModal({ counter, workerState, activeZoneType, setActiveZ
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
-                            style={{ fontSize: 10, padding: '2px 8px', color: '#0284c7', fontWeight: 700 }}
+                            style={{ fontSize: 10, padding: '2px 8px', color: '#d45770', fontWeight: 700 }}
                             onClick={() => handleSnapToTop(idx)}
                             title="Snap Y to 0% (Top border)"
                           >
@@ -1938,9 +1976,9 @@ function LittleBigScreenModal({ counter, workerState, activeZoneType, setActiveZ
                     type="checkbox"
                     checked={Boolean(counter.is_24_7)}
                     onChange={(e) => onZoneChange({ is_24_7: e.target.checked })}
-                    style={{ width: 16, height: 16, accentColor: '#0284c7' }}
+                    style={{ width: 16, height: 16, accentColor: '#d45770' }}
                   />
-                  <span>24/7 Continuous Monitoring (e.g. Inpatient / Emergency)</span>
+                  <span>Open all day</span>
                 </label>
 
                 {!counter.is_24_7 && (
@@ -2008,11 +2046,11 @@ function LittleBigScreenModal({ counter, workerState, activeZoneType, setActiveZ
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                     <label className="form-label" style={{ margin: 0 }}>Max Queue Capacity Limit</label>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span style={{ fontWeight: 800, color: '#0284c7' }}>{counter.capacity_threshold} people</span>
+                      <span style={{ fontWeight: 800, color: '#d45770' }}>{counter.capacity_threshold} people</span>
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        style={{ fontSize: 10.5, padding: '2px 8px', color: '#0284c7', borderColor: '#bae6fd', background: '#f0f9ff', fontWeight: 700 }}
+                        style={{ fontSize: 10.5, padding: '2px 8px', color: '#d45770', borderColor: '#f5d1d8', background: '#fdf6f7', fontWeight: 700 }}
                         onClick={() => onZoneChange({ capacity_threshold: calcAutoCapacity(counter.queue_zone) })}
                         title="Auto-calculate overcrowding limit based on queue zone size"
                       >

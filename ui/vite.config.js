@@ -17,7 +17,8 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: 'dist',
+    outDir: '../backend/dist',
+    emptyOutDir: true,
   },
 });
 

@@ -1,6 +1,6 @@
-# Medanta Hospital - Cash & Service Counter Operations Monitor
+# Harley's - Cash Counter Monitor
 
-> AI-powered queue intelligence and staff efficiency monitoring system for hospital admission desks, outpatient billing, and pharmacy counters. Accurately tracks customer waiting times, queue build-ups, and counter abandonment alerts.
+> Queue and staff monitoring for Harley's counter. Tracks customer wait time, queue length, and an unattended counter.
 
 ---
 

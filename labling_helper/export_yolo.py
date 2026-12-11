@@ -142,7 +142,7 @@ def export_to_yolo(
             f.write("\n".join(yolo_lines) + "\n")
 
     # Generate data.yaml
-    yaml_content = f"""# Medanta Hospital Counter & Phone Monitoring Dataset
+    yaml_content = f"""# Harley's Counter & Phone Monitoring Dataset
 path: /content/dataset
 train: images/train
 val: images/val

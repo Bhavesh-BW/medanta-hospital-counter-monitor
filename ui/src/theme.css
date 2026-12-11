@@ -1,20 +1,21 @@
 :root {
-  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-sans: 'Poppins', 'Lato', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-display: 'Cormorant Garamond', Georgia, serif;
   --font-mono: 'JetBrains Mono', monospace;
 
-  --bg-app: #f4f6fa;
-  --bg-card: #ffffff;
-  --bg-card-hover: #f8fafc;
-  --border-card: #e2e8f0;
-  --border-light: #f1f5f9;
+  --bg-app: #f7f1ee;
+  --bg-card: #fefefa;
+  --bg-card-hover: #fdf6f7;
+  --border-card: #eadfd9;
+  --border-light: #f6f1ee;
 
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #94a3b8;
+  --text-primary: #221f1f;
+  --text-secondary: #4a4a4a;
+  --text-muted: #8a7d78;
 
-  --medanta-blue: #0284c7;
-  --medanta-indigo: #4f46e5;
-  --medanta-cyan: #06b6d4;
+  --medanta-blue: #d45770;
+  --medanta-indigo: #9a3148;
+  --medanta-cyan: #c0445c;
 
   --status-green: #10b981;
   --status-green-bg: #ecfdf5;
@@ -42,6 +43,9 @@
 body {
   font-family: var(--font-sans);
   background-color: var(--bg-app);
+  background-image:
+    radial-gradient(900px 420px at 100% -8%, rgba(212, 87, 112, 0.14), transparent 60%),
+    radial-gradient(700px 360px at -10% 0%, rgba(203, 235, 242, 0.45), transparent 55%);
   color: var(--text-primary);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
@@ -64,11 +68,39 @@ body {
   border-bottom: 1px solid var(--border-card);
 }
 
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.brand-mark {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: #221f1f;
+  color: #fefefa;
+  display: grid;
+  place-items: center;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1;
+}
+.brand-kicker {
+  margin: 0;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: #d45770;
+}
 .header-title-group h1 {
-  font-size: 24px;
-  font-weight: 800;
-  color: #1e293b;
-  letter-spacing: -0.5px;
+  font-family: var(--font-display);
+  font-size: 34px;
+  font-weight: 600;
+  color: #221f1f;
+  letter-spacing: 0.01em;
+  line-height: 0.95;
 }
 
 .header-subtitle {
@@ -159,7 +191,7 @@ body {
 }
 
 .kpi-icon-purple { background: #f3e8ff; color: #9333ea; }
-.kpi-icon-blue { background: #e0f2fe; color: #0284c7; }
+.kpi-icon-blue { background: #f5d1d8; color: #d45770; }
 .kpi-icon-amber { background: #fef3c7; color: #d97706; }
 .kpi-icon-green { background: #dcfce7; color: #16a34a; }
 .kpi-icon-red { background: #fee2e2; color: #dc2626; }
@@ -246,8 +278,8 @@ body {
 }
 
 .status-table tr.is-selected td {
-  background-color: #f0f9ff;
-  border-color: #bae6fd;
+  background-color: #fdf6f7;
+  border-color: #f5d1d8;
 }
 
 .status-table tr {
@@ -533,8 +565,8 @@ body {
 }
 
 .incident-tab.active {
-  background: #0284c7;
-  border-color: #0284c7;
+  background: #d45770;
+  border-color: #d45770;
   color: #ffffff;
   box-shadow: 0 2px 4px rgba(2, 132, 199, 0.25);
 }
@@ -859,5 +891,5 @@ body {
 }
 
 .hourly-timeline-scroll::-webkit-scrollbar-thumb:hover {
-  background: #0284c7;
+  background: #d45770;
 }

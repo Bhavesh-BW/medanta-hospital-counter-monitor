@@ -1,6 +1,6 @@
 """Customer Anger Detection Plugin.
 
-Self-contained, pluggable module for Medanta Hospital Counter Monitor:
+Self-contained, pluggable module for Harley's Counter Monitor:
 1. Runs YuNet Face Detector (OpenCV DNN FaceDetectorYN) on customer queue persons only.
 2. Evaluates facial expressions using AffectNet-7 (DDAMFN) TorchScript model.
 3. Flags anger when anger score exceeds threshold or is dominant expression.

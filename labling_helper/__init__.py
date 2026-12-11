@@ -1,4 +1,4 @@
-"""Labling Helper package for Medanta Hospital Counter Monitor.
+"""Labling Helper package for Harley's Counter Monitor.
 Automates dataset annotation for AnyLabeling.
 """
 

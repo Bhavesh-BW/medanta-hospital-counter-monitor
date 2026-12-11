@@ -50,7 +50,7 @@ def extract_video_samples(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
-    print(" 📹 Medanta Video Frame Extraction Tool (1 FPS Sampling)")
+    print(" 📹 Harley's Video Frame Extraction Tool (1 FPS Sampling)")
     print("=" * 70)
     print(f" Source Video   : {video_path}")
     print(f" Sampling Rate  : 1 frame every {interval_seconds:.1f}s (1 FPS)")
@@ -129,7 +129,7 @@ def extract_video_samples(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Extract 1 FPS frame samples from Medanta video for AnyLabeling.")
+    parser = argparse.ArgumentParser(description="Extract 1 FPS frame samples from Harley's video for AnyLabeling.")
     parser.add_argument(
         "--video",
         type=str,

@@ -1,4 +1,4 @@
-# Unified Medanta Hospital 5-Class Detection Dataset
+# Unified Harley's 5-Class Detection Dataset
 path: /content/dataset
 train: images/train
 val: images/val

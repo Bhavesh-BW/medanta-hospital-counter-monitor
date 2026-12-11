@@ -1,4 +1,4 @@
-"""Medanta Hospital — Counter & Queue Monitoring System.
+"""Harley's — Counter & Queue Monitoring System.
 
 Real-time continuous multi-camera analysis for hospital service counters:
 1. Live Person Detection & Tracking (YOLO11 COCO class 0 with IoU + Centroid dwell tracking).
@@ -16,6 +16,7 @@ Real-time continuous multi-camera analysis for hospital service counters:
    - Serves REST APIs, live MJPEG video feeds, snapshot frames for zone editing, and production React UI.
 """
 
+import base64
 import collections
 import json
 import os
@@ -23,6 +24,7 @@ import pathlib
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import threading
 import time
 import urllib.request
@@ -38,9 +40,15 @@ os.environ['VECLIB_MAXIMUM_THREADS'] = '2'
 os.environ['NUMEXPR_NUM_THREADS'] = '2'
 os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp|fflags;nobuffer|max_delay;500000')
 import cv2
+
+SEATING_DIR = Path(__file__).resolve().parents[2] / 'medanta-hospital-unified-portal' / 'seating'
+if str(SEATING_DIR) not in sys.path:
+    sys.path.insert(0, str(SEATING_DIR))
+from customer_book import CustomerBook, consider, face_is_clear
 import numpy as np
 import torch
 from ultralytics import YOLO
+from webrtc_hub import WebRTCHub
 cv2.setNumThreads(2)
 try:
     torch.set_num_threads(2)
@@ -103,6 +111,11 @@ if os.path.exists(MODE_STATE_FILE):
 
 DB_PATH = DEMO_DB_PATH if CURRENT_FEED_MODE == 'demo' else LIVE_DB_PATH
 RTSP_BASE = os.environ.get('RTSP_BASE', 'rtsp://124.123.89.162:31554/live')
+CUSTOMER_CAMERAS = [
+    {'id': 'cash_counter_top', 'name': 'Cash counter top', 'url': f'{RTSP_BASE}/cash_counter_top'},
+    {'id': 'cash_counter_FR', 'name': 'Cash counter front right', 'url': f'{RTSP_BASE}/cash_counter_FR'},
+    {'id': 'cash_counter_FL', 'name': 'Cash counter front left', 'url': f'{RTSP_BASE}/cash_counter_FL'},
+]
 DEVICE = os.environ.get('DEVICE', 'cuda:0' if torch.cuda.is_available() else 'cpu')
 
 # ── Stream Source Flag ─────────────────────────────────────────────────────────
@@ -138,6 +151,22 @@ ENABLE_ANGER_DETECTION = os.environ.get('ENABLE_ANGER_DETECTION', 'True').lower(
 # Confidence threshold for customer anger & agitation (0.55 high threshold to prevent neutral face misclassifications)
 ANGER_THRESHOLD = float(os.environ.get('ANGER_THRESHOLD', os.environ.get('ANGER_CONFIDENCE_THRESHOLD', '0.55')))
 ANGER_CONFIDENCE_THRESHOLD = ANGER_THRESHOLD
+# A face in the queue that matches an enrolled employee is staff, not a waiting customer.
+EMPLOYEE_FACE_SIM = float(os.environ.get('EMPLOYEE_FACE_SIM', '0.42'))
+EMPLOYEE_SCAN_INTERVAL = max(1, int(os.environ.get('EMPLOYEE_SCAN_INTERVAL', '6' if 'cuda' in str(DEVICE) else '8')))
+ATTENDANCE_BACKEND = pathlib.Path(os.environ.get(
+    'ATTENDANCE_BACKEND',
+    str(ROOT.parent.parent / 'medanta-hospital-attendance' / 'backend'),
+))
+ATTENDANCE_DB = os.environ.get('FACE_TRACKER_DB', str(ATTENDANCE_BACKEND / 'face_tracker.db'))
+ATTENDANCE_MODELS = ATTENDANCE_BACKEND / 'models'
+ARCFACE_DST = np.array([
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
+], dtype=np.float32)
 # Emotion classes for AffectNet-7 DDAMFN model
 EMOTION_LABELS = ["neutral", "happy", "sad", "surprise", "fear", "disgust", "anger"]
 COLOR_ANGER = (40, 40, 240)          # Red for customer anger
@@ -166,38 +195,7 @@ COLOR_AWAY = (40, 180, 240)           # Orange
 COLOR_BG_DARK = (20, 22, 28)
 COLOR_PHONE = (235, 52, 198)          # Magenta / Pink for mobile phone usage
 
-DEFAULT_INITIAL_COUNTERS = [
-    {
-        'id': 'recep1',
-        'name': 'Main Reception 1',
-        'stream': 'recep1',
-        'role': 'reception',
-        'capacity_threshold': 7,
-        'unattended_seconds': 60,
-        'service_time_mins': 2.0,
-        'monitoring_start': '09:00',
-        'monitoring_end': '17:00',
-        'is_24_7': False,
-        'phone_staff_only': True,
-        'staff_zone': [[0.173, 0.922], [0.657, 0.448], [0.91, 0.629], [0.73, 1.0]],
-        'queue_zone': [[0.137, 0.589], [0.469, 0.395], [0.629, 0.423], [0.228, 0.719]],
-    },
-    {
-        'id': 'recep2',
-        'name': 'Main Reception 2',
-        'stream': 'recep2',
-        'role': 'reception',
-        'capacity_threshold': 6,
-        'unattended_seconds': 60,
-        'service_time_mins': 2.5,
-        'monitoring_start': '09:00',
-        'monitoring_end': '17:00',
-        'is_24_7': False,
-        'phone_staff_only': True,
-        'staff_zone': [[0.061, 0.405], [0.34, 0.204], [0.845, 0.997], [0.34, 1.0]],
-        'queue_zone': [[0.449, 0.224], [0.591, 0.154], [0.9, 0.448], [0.771, 0.573]],
-    },
-]
+DEFAULT_INITIAL_COUNTERS = []
 
 
 def format_ist_time(epoch_ms, fmt='%I:%M:%S %p'):
@@ -703,7 +701,7 @@ class Store:
                     'avg_wait_seconds': r[7],
                     'staff_present': bool(r[8]),
                     'unattended_seconds': r[9],
-                    'details': r[10],
+                    'details': str(r[10] or '').replace('patient(s)', 'customer(s)').replace('patients', 'customers').replace('patient', 'customer'),
                     'photo_url': f'/api/events/{r[0]}/photo' if (len(r) > 11 and r[11]) else None,
                     'crop_url': f'/api/events/{r[0]}/crop' if (len(r) > 12 and r[12]) else None,
                 })
@@ -745,6 +743,24 @@ class Track:
         self.dwell_seconds = 0.0
         self.role = 'unknown'
         self.misses = 0
+        self.is_employee = False
+        self.employee_id = None
+        self.employee_name = None
+        self.employee_candidate = None
+        self.employee_hits = 0
+        self.staff_since = None
+        self.last_face_check = 0.0
+        self.last_guest_check = 0.0
+        self.last_touch = 0.0
+        self.customer_id = None
+        self.customer_code = None
+        self.guest_candidate = None
+        self.guest_hits = 0
+        self.guest_emb = None
+        self.guest_photo = ''
+        self.skip_guest = False
+        self.in_staff_zone = False
+        self.in_queue_zone = False
 
     @property
     def bottom_mid(self):
@@ -839,8 +855,12 @@ class RTSPGrabber(threading.Thread):
         self.latest_frame = None
         self.is_connected = False
         self.last_frame_time = 0.0
+        self.preview_jpeg = None
+        self.preview_time = 0.0
+        self._last_encode = 0.0
 
     def run(self):
+        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = 'rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|loglevel;error'
         while self.running:
             cap = cv2.VideoCapture(self.stream_url, cv2.CAP_FFMPEG)
             try:
@@ -859,7 +879,13 @@ class RTSPGrabber(threading.Thread):
                 self.is_connected = True
 
             while self.running:
-                ret, frame = cap.read()
+                got = False
+                for _ in range(3):
+                    if not cap.grab():
+                        got = False
+                        break
+                    got = True
+                ret, frame = cap.retrieve() if got else (False, None)
                 if not ret or frame is None:
                     with self.lock:
                         self.is_connected = False
@@ -874,6 +900,17 @@ class RTSPGrabber(threading.Thread):
                     self.latest_frame = frame
                     self.is_connected = True
                     self.last_frame_time = now
+                if now - self._last_encode >= 0.12:
+                    self._last_encode = now
+                    view_h, view_w = frame.shape[:2]
+                    view = frame
+                    if view_w > 960:
+                        view = cv2.resize(frame, (960, max(1, int(view_h * 960 / view_w))))
+                    ok_j, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                    if ok_j:
+                        with self.lock:
+                            self.preview_jpeg = buf.tobytes()
+                            self.preview_time = now
 
             cap.release()
             time.sleep(1.0)
@@ -899,7 +936,7 @@ def generate_standby_frame(counter_id, counter_name, stream_url, target_w=1280, 
     # Top header bar
     cv2.rectangle(img, (0, 0), (target_w, 38), (12, 14, 18), -1)
     ist_time = time.strftime('%Y-%m-%d %H:%M:%S IST', time.gmtime(time.time() + 19800))
-    cv2.putText(img, f"MEDANTA HOSPITAL — {counter_name.upper()} | {ist_time}", (16, 25),
+    cv2.putText(img, f"HARLEY'S — {counter_name.upper()} | {ist_time}", (16, 25),
                 cv2.FONT_HERSHEY_DUPLEX, 0.55, (220, 225, 230), 1, cv2.LINE_AA)
     cv2.putText(img, "[STANDBY RELAY]", (target_w - 180, 25),
                 cv2.FONT_HERSHEY_DUPLEX, 0.55, (250, 180, 50), 1, cv2.LINE_AA)
@@ -1012,6 +1049,8 @@ class CounterWorker(threading.Thread):
 
     def update_zones(self, new_config):
         with self.lock:
+            if new_config.get('name'):
+                self.config['name'] = str(new_config['name']).strip()
             if 'staff_zone' in new_config:
                 self.staff_zone = new_config['staff_zone']
             if 'queue_zone' in new_config:
@@ -1266,6 +1305,7 @@ class CounterWorker(threading.Thread):
 
             persons_in_staff = 0
             persons_in_queue = []
+            queue_candidates = []
             for tr in self.tracks:
                 foot_x = (tr.bbox[0] + tr.bbox[2]) / 2.0
                 foot_y = float(tr.bbox[3]) - 2.0
@@ -1281,12 +1321,58 @@ class CounterWorker(threading.Thread):
                     _point_in_norm_poly(pt_torso, staff_poly)
                 )
                 in_queue = _point_in_norm_poly(pt_foot, queue_poly)
-
+                # A person standing in the queue is a customer until their face
+                # matches an enrolled employee twice. Overlap with the staff zone
+                # does not turn them into staff.
+                if in_queue:
+                    in_staff = False
+                tr.in_staff_zone = in_staff
+                tr.in_queue_zone = in_queue
                 if in_staff:
+                    if tr.staff_since is None:
+                        tr.staff_since = now
+                else:
+                    tr.staff_since = None
+                if in_queue and not tr.is_employee and tr.misses == 0:
+                    queue_candidates.append(tr)
+
+            if queue_candidates and (self.frame_idx % EMPLOYEE_SCAN_INTERVAL == 0):
+                self.model_pool.refresh_staff_gallery()
+                checked = 0
+                for tr in queue_candidates:
+                    if checked >= 2 or (now - tr.last_face_check) < 1.5:
+                        continue
+                    tr.last_face_check = now
+                    checked += 1
+                    emp_id, emp_name, score = self.model_pool.match_employee(frame, tr.bbox)
+                    if emp_id and score >= max(0.55, EMPLOYEE_FACE_SIM):
+                        if tr.employee_candidate == emp_id:
+                            tr.employee_hits += 1
+                        else:
+                            tr.employee_candidate = emp_id
+                            tr.employee_hits = 1
+                            tr.employee_name = emp_name
+                        if tr.employee_hits >= 2:
+                            tr.is_employee = True
+                            tr.employee_id = emp_id
+                            tr.employee_name = emp_name
+                    elif 0 < score < 0.42:
+                        tr.employee_candidate = None
+                        tr.employee_hits = 0
+
+            self._note_customers(frame, now)
+
+            for tr in self.tracks:
+                if tr.in_staff_zone:
                     tr.role = 'staff'
                     persons_in_staff += 1
                     tr.entry_queue_time = None
-                elif in_queue:
+                elif tr.in_queue_zone and tr.is_employee:
+                    # An enrolled employee standing in the queue is not a customer.
+                    tr.role = 'staff'
+                    tr.entry_queue_time = None
+                    tr.dwell_seconds = 0.0
+                elif tr.in_queue_zone:
                     if tr.entry_queue_time is None:
                         tr.entry_queue_time = now
                     tr.dwell_seconds = max(0.0, now - tr.entry_queue_time)
@@ -1301,7 +1387,8 @@ class CounterWorker(threading.Thread):
                     tr.entry_queue_time = None
                     tr.dwell_seconds = 0.0
 
-            staff_present = (persons_in_staff > 0)
+            on_duty = sum(1 for tr in self.tracks if tr.misses == 0 and tr.role == 'staff')
+            staff_present = on_duty > 0
             queue_count = len(persons_in_queue)
             dwell_times = [t.dwell_seconds for t in persons_in_queue]
             avg_dwell = np.mean(dwell_times) if dwell_times else 0.0
@@ -1485,7 +1572,7 @@ class CounterWorker(threading.Thread):
                             'avg_wait_seconds': avg_dwell,
                             'staff_present': False,
                             'unattended_seconds': unattend_duration,
-                            'details': f"Counter unattended for {unattend_duration}s with {queue_count} patient(s) waiting",
+                            'details': f"Counter unattended for {unattend_duration}s with {queue_count} customer(s) waiting",
                             'photo': jpeg_bytes
                         })
 
@@ -1557,7 +1644,7 @@ class CounterWorker(threading.Thread):
                 self.fps = fps
                 self.scan_ms = round(scan_elapsed, 1)
                 self.staff_present = staff_present
-                self.staff_count = persons_in_staff
+                self.staff_count = on_duty
                 self.queue_length = queue_count
                 self.avg_wait_seconds = round(avg_dwell, 1)
                 self.max_wait_seconds = round(max_dwell, 1)
@@ -1576,6 +1663,44 @@ class CounterWorker(threading.Thread):
         if self.grabber:
             self.grabber.stop()
         time.sleep(0.5)
+
+    def _note_customers(self, frame, now):
+        """Remember a non-employee face in the shared guest book."""
+        book = getattr(self.model_pool, 'customer_book', None)
+        if book is None:
+            return
+        stream = str(self.config.get('stream') or '')
+        if not stream.startswith('rtsp://') and not stream.startswith('http'):
+            stream = f"{RTSP_BASE}/{stream}"
+        camera_id = stream.rstrip('/').split('/')[-1] or self.config.get('id')
+        place = self.config.get('name') or camera_id
+        candidates = [
+            tr for tr in self.tracks
+            if tr.misses == 0 and not tr.is_employee and not tr.in_staff_zone and not tr.skip_guest
+        ]
+        for tr in candidates:
+            if tr.customer_id and now - tr.last_touch >= 2:
+                book.touch(tr.customer_id, camera_id, place)
+                tr.last_touch = now
+        pending = [tr for tr in candidates if not tr.customer_id or now - tr.last_guest_check >= 8]
+        if not pending:
+            return
+        pending.sort(key=lambda tr: (tr.bbox[2] - tr.bbox[0]) * (tr.bbox[3] - tr.bbox[1]), reverse=True)
+        tr = pending[0]
+        if now - tr.last_guest_check < 2:
+            return
+        tr.last_guest_check = now
+        self.model_pool.refresh_staff_gallery()
+        emb, photo = self.model_pool.embed_face(frame, tr.bbox, clear_only=True)
+        if emb is None:
+            return
+        score = self.model_pool.staff_score(emb)
+        if score >= max(0.55, EMPLOYEE_FACE_SIM):
+            tr.skip_guest = True
+            return
+        if score >= 0.40:
+            return
+        consider(tr, emb, photo, camera_id, place, book)
 
     def _render_hud(self, img, staff_poly, queue_poly, tracks, staff_present, staff_count, queue_count, avg_dwell, status, unattend_sec, cap_thresh, serv_mins, in_monitoring=True, is_fallback=False, scale_x=1.0, scale_y=1.0):
         h, w = img.shape[:2]
@@ -1615,7 +1740,11 @@ class CounterWorker(threading.Thread):
             y2 = int(tr.bbox[3] * scale_y)
             if tr.role == 'staff':
                 color = (255, 190, 40)
-                label = f"STAFF #{tr.track_id}"
+                if getattr(tr, 'is_employee', False):
+                    who = tr.employee_name or tr.employee_id or f"#{tr.track_id}"
+                    label = f"EMPLOYEE {who}"
+                else:
+                    label = f"STAFF #{tr.track_id}"
                 thick = 2
             elif tr.role == 'queue':
                 mins = int(tr.dwell_seconds // 60)
@@ -1806,6 +1935,206 @@ class ModelPool:
             self.fer_model = None
             print("Notice: Customer anger detection is disabled via configuration.")
 
+        self.employee_detector = None
+        self.arcface_sess = None
+        self.arcface_input = None
+        self.gallery_matrix = None
+        self.gallery_people = []
+        self.gallery_loaded_at = 0.0
+        self._init_employee_matcher()
+
+    def _init_employee_matcher(self):
+        det_path = MODELS / 'face_detection_yunet_2023mar.onnx'
+        if not det_path.exists():
+            det_path = ATTENDANCE_MODELS / 'face_detection_yunet_2023mar.onnx'
+        rec_path = ATTENDANCE_MODELS / 'w600k_mbf.onnx'
+        if det_path.exists():
+            try:
+                self.employee_detector = cv2.FaceDetectorYN.create(
+                    model=str(det_path),
+                    config="",
+                    input_size=(320, 320),
+                    score_threshold=0.45,
+                    nms_threshold=0.3,
+                    top_k=50,
+                    backend_id=cv2.dnn.DNN_BACKEND_OPENCV,
+                    target_id=cv2.dnn.DNN_TARGET_CPU
+                )
+            except Exception as exc:
+                self.employee_detector = None
+                print(f"Notice: Employee face detector failed: {exc}")
+        if rec_path.exists():
+            try:
+                import onnxruntime as ort
+                self.arcface_sess = ort.InferenceSession(str(rec_path), providers=['CPUExecutionProvider'])
+                self.arcface_input = self.arcface_sess.get_inputs()[0].name
+                print("Employee face match ready (attendance gallery).")
+            except Exception as exc:
+                self.arcface_sess = None
+                print(f"Notice: Employee face model unavailable: {exc}")
+        else:
+            print(f"Notice: {rec_path} not found, employees in the queue cannot be identified by face.")
+        self.refresh_staff_gallery(force=True)
+
+    def refresh_staff_gallery(self, force=False):
+        now = time.time()
+        if not force and (now - self.gallery_loaded_at) < 45:
+            return
+        self.gallery_loaded_at = now
+        if self.arcface_sess is None or not os.path.exists(ATTENDANCE_DB):
+            self.gallery_matrix = None
+            self.gallery_people = []
+            return
+        try:
+            conn = sqlite3.connect(ATTENDANCE_DB, timeout=5.0)
+            rows = conn.execute(
+                'SELECT id, name, embedding_json FROM unique_visitors WHERE embedding_json IS NOT NULL AND embedding_json != ""'
+            ).fetchall()
+            conn.close()
+        except Exception as exc:
+            print(f"Staff gallery read failed: {exc}")
+            return
+        vecs = []
+        people = []
+        for emp_id, name, raw in rows:
+            try:
+                arr = np.asarray(json.loads(raw), dtype=np.float32).flatten()
+            except Exception:
+                continue
+            if arr.size != 512:
+                continue
+            norm = float(np.linalg.norm(arr))
+            if norm < 1e-6:
+                continue
+            label = (name or '').strip() or emp_id
+            vecs.append(arr / norm)
+            people.append({'id': emp_id, 'name': label})
+        with self.face_lock:
+            if vecs:
+                self.gallery_matrix = np.vstack(vecs).astype(np.float32)
+                self.gallery_people = people
+            else:
+                self.gallery_matrix = None
+                self.gallery_people = []
+
+    def embed_face(self, frame, bbox, clear_only=False):
+        """Return a normalised face vector and a small portrait, or (None, '')."""
+        if self.employee_detector is None or self.arcface_sess is None:
+            return None, ''
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        h_box = max(1, y2 - y1)
+        ox, oy = max(0, x1), max(0, y1)
+        crop = frame[oy:min(frame.shape[0], y1 + int(h_box * 0.62)), ox:min(frame.shape[1], x2)]
+        if crop.size == 0 or crop.shape[0] < 36 or crop.shape[1] < 36:
+            return None, ''
+        try:
+            with self.face_lock:
+                self.employee_detector.setInputSize((crop.shape[1], crop.shape[0]))
+                _, faces = self.employee_detector.detect(crop)
+                if faces is None or len(faces) == 0:
+                    return None, ''
+                face = max(faces, key=lambda f: float(f[-1]))
+                if float(face[-1]) < 0.45 or len(face) < 14:
+                    return None, ''
+                if clear_only and not face_is_clear(face):
+                    return None, ''
+                pts = np.array([
+                    [face[4] + ox, face[5] + oy],
+                    [face[6] + ox, face[7] + oy],
+                    [face[8] + ox, face[9] + oy],
+                    [face[10] + ox, face[11] + oy],
+                    [face[12] + ox, face[13] + oy],
+                ], dtype=np.float32)
+                tform, _ = cv2.estimateAffinePartial2D(pts, ARCFACE_DST)
+                if tform is None:
+                    return None, ''
+                warped = cv2.warpAffine(frame, tform, (112, 112), borderValue=0.0)
+                blob = np.transpose((warped.astype(np.float32) - 127.5) / 127.5, (2, 0, 1))[np.newaxis, ...]
+                emb = self.arcface_sess.run(None, {self.arcface_input: blob})[0][0]
+                norm = float(np.linalg.norm(emb))
+                if norm < 1e-6:
+                    return None, ''
+                ok, buf = cv2.imencode('.jpg', warped, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                photo = base64.b64encode(buf).decode('ascii') if ok else ''
+                return (emb / norm).astype(np.float32), photo
+        except Exception:
+            return None, ''
+
+    def staff_score(self, emb):
+        if emb is None or self.gallery_matrix is None:
+            return 0.0
+        sims = self.gallery_matrix @ emb
+        return float(sims[int(np.argmax(sims))])
+
+    def match_employee(self, frame, bbox):
+        """Return the enrolled employee whose face is on this person, if the match is clear."""
+        if self.gallery_matrix is None:
+            return None, None, 0.0
+        emb, _photo = self.embed_face(frame, bbox)
+        if emb is None:
+            return None, None, 0.0
+        score = self.staff_score(emb)
+        if score < EMPLOYEE_FACE_SIM:
+            return None, None, score
+        sims = self.gallery_matrix @ emb
+        person = self.gallery_people[int(np.argmax(sims))]
+        return person['id'], person['name'], score
+
+
+class IdentityWatcher(threading.Thread):
+    """Watch an extra cash camera for faces without turning it into a queue counter."""
+
+    def __init__(self, camera, model_pool):
+        super().__init__(daemon=True, name=f"Identity-{camera['id']}")
+        self.camera = camera
+        self.model_pool = model_pool
+        self.running = True
+        self.grabber = RTSPGrabber(camera['url'])
+        self.states = {}
+
+    def run(self):
+        self.grabber.start()
+        while self.running:
+            frame, connected = self.grabber.get_latest_frame()
+            book = getattr(self.model_pool, 'customer_book', None)
+            if frame is None or book is None or not connected:
+                time.sleep(0.6)
+                continue
+            try:
+                with self.model_pool.lock:
+                    results = self.model_pool.model.predict(
+                        frame, classes=[0], conf=0.35, verbose=False, device=DEVICE, imgsz=640
+                    )
+                boxes = []
+                for result in results:
+                    if result.boxes is None or len(result.boxes) == 0:
+                        continue
+                    boxes.extend(np.nan_to_num(result.boxes.xyxy.cpu().numpy(), nan=0.0).tolist())
+                if not boxes:
+                    time.sleep(1.2)
+                    continue
+                boxes.sort(key=lambda item: (item[2] - item[0]) * (item[3] - item[1]), reverse=True)
+                self.model_pool.refresh_staff_gallery()
+                noted = False
+                for box in boxes[:3]:
+                    key = int(box[0] // 40)
+                    state = self.states.setdefault(key, {})
+                    emb, photo = self.model_pool.embed_face(frame, box, clear_only=True)
+                    if emb is None:
+                        continue
+                    score = self.model_pool.staff_score(emb)
+                    if score >= 0.50:
+                        continue
+                    if score < 0.40:
+                        consider(state, emb, photo, self.camera['id'], self.camera['name'], book)
+                        noted = True
+                if not noted:
+                    time.sleep(0.4)
+            except Exception as exc:
+                print(f"Customer camera {self.camera['id']} notice: {exc}", flush=True)
+            time.sleep(1.2)
+        self.grabber.stop()
+
 
 # ── Server State & Manager ───────────────────────────────────────────────────
 class CounterServer:
@@ -1827,8 +2156,49 @@ class CounterServer:
             self.workers[c['id']] = worker
             worker.start()
 
+        try:
+            self.model_pool.customer_book = CustomerBook(str(SEATING_DIR / 'customers.db'))
+            print('Customer book shared across the cash and seating cameras.', flush=True)
+        except Exception as exc:
+            self.model_pool.customer_book = None
+            print(f'Notice: customer book unavailable: {exc}', flush=True)
+
+        self.identity_watchers = []
+        running_urls = set()
+        for c in existing:
+            stream = str(c.get('stream') or '')
+            if not stream.startswith('rtsp://') and not stream.startswith('http'):
+                stream = f"{RTSP_BASE}/{stream}"
+            running_urls.add(stream.rstrip('/'))
+        for cam in CUSTOMER_CAMERAS:
+            if cam['url'].rstrip('/') in running_urls:
+                continue
+            watcher = IdentityWatcher(cam, self.model_pool)
+            self.identity_watchers.append(watcher)
+            watcher.start()
+            print(f"Watching {cam['name']} for the same guests.", flush=True)
+
         self.sampler_thread = threading.Thread(target=self._run_trend_sampler, daemon=True, name="TrendSampler")
         self.sampler_thread.start()
+
+    def customer_frame(self, camera_id):
+        for watcher in getattr(self, 'identity_watchers', []):
+            if watcher.camera.get('id') == camera_id:
+                with watcher.grabber.lock:
+                    return watcher.grabber.preview_jpeg
+        for worker in self.workers.values():
+            stream = str(worker.config.get('stream') or '').rstrip('/')
+            if not stream.endswith(camera_id):
+                continue
+            preview = None
+            grabber = getattr(worker, 'grabber', None)
+            if grabber is not None:
+                with grabber.lock:
+                    preview = grabber.preview_jpeg
+            with worker.lock:
+                annotated = worker.latest_jpeg
+            return preview or annotated
+        return None
 
     def _run_trend_sampler(self):
         while self.running:
@@ -2135,6 +2505,19 @@ class Handler(BaseHTTPRequestHandler):
                 'active_db': os.path.basename(str(DB_PATH))
             })
 
+        cam_match = re.match(r'^/api/customer-camera/([A-Za-z0-9_]+)\.jpg$', path)
+        if cam_match:
+            blob = _SERVER.customer_frame(cam_match.group(1))
+            if not blob:
+                return self._json(404, {'error': 'No frame yet'})
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'image/jpeg')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(blob)))
+            self.end_headers()
+            return self.wfile.write(blob)
+
         if path == '/api/state':
             qs = parse_qs(url.query)
             cid = qs.get('counter_id', [None])[0]
@@ -2298,6 +2681,36 @@ class Handler(BaseHTTPRequestHandler):
             success, res = _SERVER.add_counter(payload)
             return self._json(201 if success else 400, res)
 
+        if path == '/api/webrtc':
+            cid = (payload.get('stream') or payload.get('counter') or '').strip()
+            sdp = payload.get('sdp') or ''
+            if not cid or not sdp:
+                return self._json(400, {'error': 'stream and sdp are required'})
+
+            def get_jpeg(counter_id=cid):
+                worker = _SERVER.workers.get(counter_id)
+                if not worker:
+                    return None
+                with worker.lock:
+                    annotated = worker.latest_jpeg
+                    annotated_at = getattr(worker, 'latest_frame_time', 0) or 0
+                grabber = getattr(worker, 'grabber', None)
+                preview = None
+                preview_at = 0
+                if grabber is not None:
+                    with grabber.lock:
+                        preview = grabber.preview_jpeg
+                        preview_at = grabber.preview_time
+                if preview and preview_at > annotated_at + 0.4:
+                    return preview
+                return annotated or preview
+
+            try:
+                answer = WEBRTC.offer(sdp, get_jpeg)
+            except Exception as exc:
+                return self._json(500, {'error': str(exc)[:300]})
+            return self._json(200, answer)
+
         return self._json(404, {'error': 'Endpoint not found'})
 
     def do_PUT(self):
@@ -2337,12 +2750,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {'error': 'Endpoint not found'})
 
 
+WEBRTC = WebRTCHub()
+
+
 def run(host='0.0.0.0', port=8195):
     global _SERVER
     _SERVER = CounterServer()
     server = ThreadingHTTPServer((host, port), Handler)
     print(f"\n=======================================================")
-    print(f" Medanta Hospital — Counter & Queue Monitoring System")
+    print(f" Harley's — Counter & Queue Monitoring System")
     print(f" Running on http://{host}:{port}")
     print(f" Inference Device: {DEVICE}")
     print(f"=======================================================\n")

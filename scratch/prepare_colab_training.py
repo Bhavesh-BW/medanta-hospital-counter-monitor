@@ -166,7 +166,7 @@ def main():
     logger.info(f"New samples added: {stats['new_train']} train, {stats['new_val']} val.")
 
     # 4. Generate 5-class data.yaml
-    data_yaml_content = """# Unified Medanta Hospital 5-Class Detection Dataset
+    data_yaml_content = """# Unified Harley's 5-Class Detection Dataset
 path: /content/dataset
 train: images/train
 val: images/val

@@ -14,7 +14,7 @@ from .config import DEFAULT_INPUT_DIR, DEFAULT_OUTPUT_DIR
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Auto-labeling tool for AnyLabeling (Medanta Hospital Counter Monitor)."
+        description="Auto-labeling tool for AnyLabeling (Harley's Counter Monitor)."
     )
     parser.add_argument(
         "--input",
@@ -48,7 +48,7 @@ def main():
     )
 
     print("=" * 60)
-    print(" Medanta Counter Monitor — Auto-Labeling Helper")
+    print(" Harley's Counter Monitor — Auto-Labeling Helper")
     print("=" * 60)
     print(f" Input folder:  {args.input}")
     print(f" Output folder: {args.output}")

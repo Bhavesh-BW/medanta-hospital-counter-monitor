@@ -1,7 +1,7 @@
 @echo off
-title Medanta Hospital - Cash & Service Counter Operations Monitor
+title Harley's - Cash Counter
 echo ======================================================================
-echo   Medanta Hospital - Cash & Service Counter Operations Monitor
+echo   Harley's - Cash Counter
 echo   Opening at: http://localhost:8195
 echo ======================================================================
 cd /d "%~dp0backend"
