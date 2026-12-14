@@ -519,21 +519,12 @@ export default function App() {
           {/* Feed Source Mode Toggle Pill */}
           <button
             type="button"
+            className="btn-feed-source"
             onClick={handleToggleFeedSource}
             style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '7px',
-              padding: '6px 14px',
-              borderRadius: '8px',
-              fontSize: '12px',
-              fontWeight: '700',
-              cursor: 'pointer',
               border: feedSource === 'demo' ? '1.5px solid #8b5cf6' : '1.5px solid #10b981',
               backgroundColor: feedSource === 'demo' ? '#f5f3ff' : '#ecfdf5',
               color: feedSource === 'demo' ? '#6d28d9' : '#047857',
-              boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
-              transition: 'all 0.2s ease'
             }}
             title={feedSource === 'demo' ? "Currently playing Demo Recordings. Click to switch to Live RTSP Feeds." : "Currently streaming Live RTSP Feeds. Click to switch to Demo Recordings."}
           >
@@ -542,7 +533,8 @@ export default function App() {
               height: '8px',
               borderRadius: '50%',
               backgroundColor: feedSource === 'demo' ? '#7c3aed' : '#10b981',
-              boxShadow: feedSource === 'demo' ? '0 0 6px #7c3aed' : '0 0 6px #10b981'
+              boxShadow: feedSource === 'demo' ? '0 0 6px #7c3aed' : '0 0 6px #10b981',
+              flexShrink: 0,
             }}></span>
             <span>{feedSource === 'demo' ? '🎬 Demo Mode (Recordings)' : '🟢 Live Feeds Active'}</span>
             <span style={{ fontSize: '10px', opacity: 0.7, textDecoration: 'underline', marginLeft: '2px' }}>
@@ -550,11 +542,11 @@ export default function App() {
             </span>
           </button>
 
-          <span style={{ fontSize: 13, color: '#475569', fontWeight: 600 }}>
+          <span style={{ fontSize: 12.5, color: '#475569', fontWeight: 600, whiteSpace: 'nowrap' }}>
             {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
           </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span style={{ fontSize: 12, color: '#64748b', fontWeight: 600 }}>Period:</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' }}>
+            <span style={{ fontSize: 11.5, color: '#64748b', fontWeight: 600 }}>Period:</span>
             <select
               className="campus-select"
               value={timeRange}
@@ -673,14 +665,14 @@ export default function App() {
       <div className="middle-3col-grid">
         {/* Column 1: Live Real Queue Wait Time Trend / Hourly Rush Timeline */}
         <div className="panel-card">
-          <div className="panel-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 6 }}>
-            <div>
+          <div className="panel-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'nowrap', gap: 8 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
               <h3 className="panel-title" style={{ margin: 0 }}>Queue Wait Time Trend</h3>
               <div style={{ fontSize: 11.5, color: '#0284c7', fontWeight: 600, marginTop: 2 }}>
                 ● {selectedCounter.name} ({trendViewMode === 'rolling' ? 'Live Rolling Analysis' : 'Hourly Rush & Peak Timeline'})
               </div>
             </div>
-            <div style={{ display: 'flex', gap: 4, background: '#f1f5f9', padding: 2, borderRadius: 6 }}>
+            <div style={{ display: 'flex', gap: 3, background: '#f1f5f9', padding: 2, borderRadius: 6, flexShrink: 0, whiteSpace: 'nowrap' }}>
               <button
                 type="button"
                 onClick={() => setTrendViewMode('rolling')}
@@ -689,10 +681,11 @@ export default function App() {
                   background: trendViewMode === 'rolling' ? '#ffffff' : 'transparent',
                   color: trendViewMode === 'rolling' ? '#0284c7' : '#64748b',
                   fontWeight: 700,
-                  fontSize: 11,
-                  padding: '3px 8px',
+                  fontSize: 10.5,
+                  padding: '3px 7px',
                   borderRadius: 4,
                   cursor: 'pointer',
+                  whiteSpace: 'nowrap',
                   boxShadow: trendViewMode === 'rolling' ? '0 1px 2px rgba(0,0,0,0.1)' : 'none',
                 }}
               >
@@ -706,10 +699,11 @@ export default function App() {
                   background: trendViewMode === 'hourly' ? '#ffffff' : 'transparent',
                   color: trendViewMode === 'hourly' ? '#0284c7' : '#64748b',
                   fontWeight: 700,
-                  fontSize: 11,
-                  padding: '3px 8px',
+                  fontSize: 10.5,
+                  padding: '3px 7px',
                   borderRadius: 4,
                   cursor: 'pointer',
+                  whiteSpace: 'nowrap',
                   boxShadow: trendViewMode === 'hourly' ? '0 1px 2px rgba(0,0,0,0.1)' : 'none',
                 }}
               >
@@ -1020,9 +1014,14 @@ export default function App() {
                       <div style={{ fontWeight: 700, color: isSelected ? '#0284c7' : '#1e293b' }}>
                         {c.name}
                       </div>
-                      <div style={{ fontSize: 10.5, color: '#94a3b8', display: 'flex', gap: 6, alignItems: 'center', marginTop: 1 }}>
-                        <span>{isSelected ? '● Active Focus' : c.stream}</span>
-                        <span style={{ fontSize: 9.5, background: '#f1f5f9', padding: '1px 5px', borderRadius: 3, color: '#64748b' }}>
+                      <div className="counter-stream-row">
+                        <span
+                          className="counter-stream-label"
+                          title={isSelected ? 'Active Focus' : c.stream}
+                        >
+                          {isSelected ? '● Active Focus' : c.stream}
+                        </span>
+                        <span className="counter-shift-pill">
                           {c.is_24_7 ? '24/7' : `${c.monitoring_start || '09:00'} - ${c.monitoring_end || '17:00'} IST`}
                         </span>
                       </div>
