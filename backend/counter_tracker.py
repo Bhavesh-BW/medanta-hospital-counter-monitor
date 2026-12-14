@@ -18,6 +18,7 @@ Real-time continuous multi-camera analysis for hospital service counters:
 
 import collections
 import json
+import math
 import os
 import pathlib
 from pathlib import Path
@@ -50,7 +51,10 @@ except Exception:
 try:
     from helpers.anger_detector import CustomerAngerDetector
 except ImportError:
-    from backend.helpers.anger_detector import CustomerAngerDetector
+    try:
+        from backend.helpers.anger_detector import CustomerAngerDetector
+    except ImportError:
+        CustomerAngerDetector = None
 
 ROOT = pathlib.Path(__file__).resolve().parent
 MODELS = ROOT / 'models'
@@ -127,8 +131,12 @@ MOBILE_OBJECT_CONFIDENCE_THRESHOLD = float(os.environ.get('MOBILE_OBJECT_CONFIDE
 # Adaptive inference sizing & frame cadence for smooth CPU playback while keeping full resolution on GPU
 PHONE_DETECTION_IMGSZ = int(os.environ.get('PHONE_DETECTION_IMGSZ', '1280'))
 PHONE_SCAN_INTERVAL = max(1, int(os.environ.get('PHONE_SCAN_INTERVAL', '4' if 'cuda' in str(DEVICE) else '12')))
-PERSON_SCAN_INTERVAL = max(1, int(os.environ.get('PERSON_SCAN_INTERVAL', '1' if 'cuda' in str(DEVICE) else '3')))
+PERSON_SCAN_INTERVAL = max(1, int(os.environ.get('PERSON_SCAN_INTERVAL', '3')))
 ANGER_SCAN_INTERVAL = max(1, int(os.environ.get('ANGER_SCAN_INTERVAL', '6' if 'cuda' in str(DEVICE) else '12')))
+# Queue tracking, anti-ghost re-ID & overcrowding debounce tuning
+TRACK_REID_MAX_AGE = float(os.environ.get('TRACK_REID_MAX_AGE', '2.0'))
+QUEUE_MIN_DWELL_SECONDS = float(os.environ.get('QUEUE_MIN_DWELL_SECONDS', '2.5'))
+QUEUE_OVERCROWD_SUSTAIN_SECONDS = float(os.environ.get('QUEUE_OVERCROWD_SUSTAIN_SECONDS', '3.0'))
 # Stage-2 binary crop verifier (yolo11n-cls gatekeeper) + multi-frame confirmation
 PHONE_VERIFIER_MODEL_FILE = os.environ.get('PHONE_VERIFIER_MODEL_FILE', 'phone_verifier.pt')
 PHONE_VERIFIER_THRESHOLD = float(os.environ.get('PHONE_VERIFIER_THRESHOLD', '0.52'))
@@ -789,8 +797,116 @@ class Track:
         self.last_seen = now
         self.misses = 0
 
-    def is_dead(self, now, max_age_seconds=3.5):
+    def is_dead(self, now, max_age_seconds=TRACK_REID_MAX_AGE):
         return (now - self.last_seen) > max_age_seconds
+
+
+def _dedupe_person_detections(detections, iou_thresh=0.55, cont_thresh=0.70):
+    """Suppress overlapping duplicate person detections keeping higher-confidence boxes."""
+    if len(detections) <= 1:
+        return detections
+    ordered = sorted(detections, key=lambda d: d[1], reverse=True)
+    kept = []
+    for box, conf in ordered:
+        area_a = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+        dup = False
+        for kbox, _ in kept:
+            if _iou(box, kbox) >= iou_thresh:
+                dup = True
+                break
+            xA = max(box[0], kbox[0])
+            yA = max(box[1], kbox[1])
+            xB = min(box[2], kbox[2])
+            yB = min(box[3], kbox[3])
+            inter = max(0, xB - xA) * max(0, yB - yA)
+            area_b = max(1, (kbox[2] - kbox[0]) * (kbox[3] - kbox[1]))
+            if inter / min(area_a, area_b) >= cont_thresh:
+                dup = True
+                break
+        if not dup:
+            kept.append((box, conf))
+    return kept
+
+
+def update_person_tracks(tracks, detections, now, frame_w, frame_h, next_track_id, max_age_seconds=TRACK_REID_MAX_AGE):
+    """Associate person detections in two passes (active tracks first, then short re-ID memory)
+    and suppress overlapping ghost tracks so wait timers persist across brief flicker without double counting."""
+    detections = _dedupe_person_detections(detections)
+    matched_tracks = set()
+    matched_dets = set()
+
+    # Pass 1: match active (misses == 0) tracks by highest IoU first
+    active_pairs = []
+    for ti, tr in enumerate(tracks):
+        if tr.misses > 0:
+            continue
+        for di, (box, _) in enumerate(detections):
+            iou = _iou(tr.bbox, box)
+            if iou > 0.25:
+                active_pairs.append((iou, ti, di))
+    active_pairs.sort(key=lambda item: item[0], reverse=True)
+    for _, ti, di in active_pairs:
+        if ti in matched_tracks or di in matched_dets:
+            continue
+        tracks[ti].update(detections[di][0], detections[di][1], now)
+        matched_tracks.add(ti)
+        matched_dets.add(di)
+
+    # Pass 2: re-attach recently missed tracks (preserving individual wait timers across brief occlusion)
+    reid_pairs = []
+    fw = max(1.0, float(frame_w))
+    fh = max(1.0, float(frame_h))
+    for ti, tr in enumerate(tracks):
+        if ti in matched_tracks or tr.misses == 0 or tr.is_dead(now, max_age_seconds=max_age_seconds):
+            continue
+        cx_t, cy_t = tr.centroid
+        area_t = max(1.0, float((tr.bbox[2] - tr.bbox[0]) * (tr.bbox[3] - tr.bbox[1])))
+        for di, (box, _) in enumerate(detections):
+            if di in matched_dets:
+                continue
+            iou = _iou(tr.bbox, box)
+            cx_d = (box[0] + box[2]) / 2.0
+            cy_d = (box[1] + box[3]) / 2.0
+            norm_dist = math.hypot((cx_t - cx_d) / fw, (cy_t - cy_d) / fh)
+            area_d = max(1.0, float((box[2] - box[0]) * (box[3] - box[1])))
+            area_ratio = area_d / area_t
+            if iou >= 0.18:
+                score = iou
+            elif norm_dist <= 0.055 and 0.50 <= area_ratio <= 2.0:
+                score = 0.15 - norm_dist
+            else:
+                continue
+            reid_pairs.append((score, ti, di))
+    reid_pairs.sort(key=lambda item: item[0], reverse=True)
+    for _, ti, di in reid_pairs:
+        if ti in matched_tracks or di in matched_dets:
+            continue
+        tracks[ti].update(detections[di][0], detections[di][1], now)
+        matched_tracks.add(ti)
+        matched_dets.add(di)
+
+    for ti, tr in enumerate(tracks):
+        if ti not in matched_tracks:
+            tr.misses += 1
+
+    for di, (box, conf) in enumerate(detections):
+        if di not in matched_dets:
+            tracks.append(Track(next_track_id, box, conf, now))
+            next_track_id += 1
+
+    active_tracks = [t for t in tracks if t.misses == 0]
+    cleaned = []
+    for t in tracks:
+        role_age = 0.5 if t.role == 'other' else max_age_seconds
+        if t.is_dead(now, max_age_seconds=role_age):
+            continue
+        if t.misses > 0:
+            # Drop stale ghost immediately if an active track overlaps it (prevents split-box lingering)
+            if any(_boxes_overlap(t.bbox, a.bbox, min_iou=0.30, min_coverage=0.55) for a in active_tracks):
+                continue
+        cleaned.append(t)
+
+    return cleaned, next_track_id
 
 
 def _iou(box_a, box_b):
@@ -979,6 +1095,7 @@ class CounterWorker(threading.Thread):
 
         self.latest_jpeg = None
         self.latest_frame_time = 0.0
+        self._last_mjpeg_ts = 0.0
         self.grabber = None
         self.latest_snapshot = None
         self.fps = 0.0
@@ -995,6 +1112,7 @@ class CounterWorker(threading.Thread):
         self.status = 'idle'
 
         self.unattended_start_time = None
+        self.overcrowd_start_time = None
         self.current_unattended_seconds = 0
         self.last_unattended_alert_sent = 0
         self.last_queue_alert_sent = 0
@@ -1318,37 +1436,18 @@ class CounterWorker(threading.Thread):
                         for box, conf in zip(xyxy, confs):
                             detections.append((box, float(conf)))
 
-                matched_tracks = set()
-                matched_dets = set()
-
-                for ti, tr in enumerate(self.tracks):
-                    best_iou = 0.0
-                    best_di = -1
-                    for di, (box, conf) in enumerate(detections):
-                        if di in matched_dets:
-                            continue
-                        iou = _iou(tr.bbox, box)
-                        if iou > 0.25 and iou > best_iou:
-                            best_iou = iou
-                            best_di = di
-                    if best_di >= 0:
-                        tr.update(detections[best_di][0], detections[best_di][1], now)
-                        matched_tracks.add(ti)
-                        matched_dets.add(best_di)
-                    else:
-                        tr.misses += 1
-
-                for di, (box, conf) in enumerate(detections):
-                    if di not in matched_dets:
-                        new_tr = Track(self.next_track_id, box, conf, now)
-                        self.next_track_id += 1
-                        self.tracks.append(new_tr)
-
-                self.tracks = [t for t in self.tracks if not t.is_dead(now, max_age_seconds=3.5)]
+                self.tracks, self.next_track_id = update_person_tracks(
+                    self.tracks, detections, now, w, h, self.next_track_id, max_age_seconds=TRACK_REID_MAX_AGE
+                )
 
             persons_in_staff = 0
             persons_in_queue = []
             for tr in self.tracks:
+                # Never count missed/hidden ghost tracks in live queue or staff counts;
+                # their entry_queue_time stays preserved during short re-ID window if they reappear.
+                if tr.misses > 0:
+                    continue
+
                 foot_x = (tr.bbox[0] + tr.bbox[2]) / 2.0
                 foot_y = float(tr.bbox[3]) - 2.0
                 pt_foot = (foot_x / w, foot_y / h)
@@ -1373,7 +1472,7 @@ class CounterWorker(threading.Thread):
                         tr.entry_queue_time = now
                     tr.dwell_seconds = max(0.0, now - tr.entry_queue_time)
 
-                    if tr.dwell_seconds >= 1.2:
+                    if tr.dwell_seconds >= QUEUE_MIN_DWELL_SECONDS:
                         tr.role = 'queue'
                         persons_in_queue.append(tr)
                     else:
@@ -1386,25 +1485,32 @@ class CounterWorker(threading.Thread):
             staff_present = (persons_in_staff > 0)
             queue_count = len(persons_in_queue)
             dwell_times = [t.dwell_seconds for t in persons_in_queue]
-            avg_dwell = np.mean(dwell_times) if dwell_times else 0.0
-            max_dwell = max(dwell_times) if dwell_times else 0.0
+            avg_dwell = float(np.mean(dwell_times)) if dwell_times else 0.0
+            max_dwell = float(max(dwell_times)) if dwell_times else 0.0
 
             in_monitoring, sched_label = self.is_in_monitoring_hours()
             status = 'normal'
             unattend_duration = 0
+            overcrowd_sustained = False
 
             if not in_monitoring:
                 status = 'closed'
                 self.unattended_start_time = None
+                self.overcrowd_start_time = None
                 unattend_duration = 0
             elif queue_count > 0:
                 if staff_present:
                     self.unattended_start_time = None
                     if queue_count > cap_thresh:
-                        status = 'high_queue'
+                        if self.overcrowd_start_time is None:
+                            self.overcrowd_start_time = now
+                        overcrowd_sustained = (now - self.overcrowd_start_time) >= QUEUE_OVERCROWD_SUSTAIN_SECONDS
+                        status = 'high_queue' if overcrowd_sustained else 'normal'
                     else:
+                        self.overcrowd_start_time = None
                         status = 'normal'
                 else:
+                    self.overcrowd_start_time = None
                     if self.unattended_start_time is None:
                         self.unattended_start_time = now
                     unattend_duration = int(now - self.unattended_start_time)
@@ -1415,6 +1521,7 @@ class CounterWorker(threading.Thread):
                         status = 'staff_away'
             else:
                 self.unattended_start_time = None
+                self.overcrowd_start_time = None
                 status = 'idle' if staff_present else 'idle_unstaffed'
 
             # ── Mobile Phone Detection: Staff Desk Monitoring Only ──
@@ -1521,28 +1628,30 @@ class CounterWorker(threading.Thread):
             self.max_anger_conf = max((ad[1] for ad in self.active_anger_detections), default=0.0)
 
             # ── 720p Resolution Downscaling Optimization (Saves 93% Bandwidth) ──
-            target_w, target_h = 1280, 720
-            if w > 1280:
-                hud_frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
-                scale_x = target_w / float(w)
-                scale_y = target_h / float(h)
-            else:
-                hud_frame = frame.copy()
-                scale_x = 1.0
-                scale_y = 1.0
+            def _encode_hud_jpeg():
+                target_w, target_h = 1280, 720
+                if w > 1280:
+                    hf = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
+                    sx, sy = target_w / float(w), target_h / float(h)
+                else:
+                    hf = frame.copy()
+                    sx, sy = 1.0, 1.0
+                self._render_hud(hf, staff_poly, queue_poly, self.tracks, staff_present,
+                                 persons_in_staff, queue_count, avg_dwell, status, unattend_duration,
+                                 cap_thresh, serv_mins, in_monitoring, is_file, scale_x=sx, scale_y=sy)
+                _, enc = cv2.imencode('.jpg', hf, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                return enc.tobytes()
 
-            self._render_hud(hud_frame, staff_poly, queue_poly, self.tracks, staff_present,
-                             persons_in_staff, queue_count, avg_dwell, status, unattend_duration,
-                             cap_thresh, serv_mins, in_monitoring, is_file, scale_x=scale_x, scale_y=scale_y)
+            need_stream_jpeg = (self.latest_jpeg is None) or ((now - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0)
+            jpeg_bytes = _encode_hud_jpeg() if need_stream_jpeg else None
 
-            _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
-            jpeg_bytes = enc.tobytes()
-
-            # Trigger incident alert events with annotated snapshot evidence
+            # Trigger incident alert events with annotated snapshot evidence (encoded lazily on alert)
             if in_monitoring and queue_count > 0:
-                if staff_present and queue_count > cap_thresh:
+                if staff_present and queue_count > cap_thresh and overcrowd_sustained:
                     if now - self.last_queue_alert_sent > 60:
                         self.last_queue_alert_sent = now
+                        if jpeg_bytes is None:
+                            jpeg_bytes = _encode_hud_jpeg()
                         self.store.log_event({
                             'counter_id': self.config['id'],
                             'counter_name': self.config['name'],
@@ -1558,6 +1667,8 @@ class CounterWorker(threading.Thread):
                 elif not staff_present and unattend_duration >= unattend_sec:
                     if now - self.last_unattended_alert_sent > 90:
                         self.last_unattended_alert_sent = now
+                        if jpeg_bytes is None:
+                            jpeg_bytes = _encode_hud_jpeg()
                         self.store.log_event({
                             'counter_id': self.config['id'],
                             'counter_name': self.config['name'],
@@ -1573,6 +1684,8 @@ class CounterWorker(threading.Thread):
 
             if staff_using_phone and (now - self.last_phone_alert_sent > 30):
                 self.last_phone_alert_sent = now
+                if jpeg_bytes is None:
+                    jpeg_bytes = _encode_hud_jpeg()
                 crop_photo = None
                 for pb, pc, _ in getattr(self, 'active_phone_detections', []):
                     pad = 20
@@ -1602,6 +1715,8 @@ class CounterWorker(threading.Thread):
 
             if self.anger_active and (now - self.last_anger_alert_sent > 30):
                 self.last_anger_alert_sent = now
+                if jpeg_bytes is None:
+                    jpeg_bytes = _encode_hud_jpeg()
                 crop_photo = None
                 max_anger_conf = max([ad[1] for ad in self.active_anger_detections]) if self.active_anger_detections else ANGER_THRESHOLD
                 for ab, ac, _, _ in getattr(self, 'active_anger_detections', []):
@@ -1634,7 +1749,8 @@ class CounterWorker(threading.Thread):
             fps = round(1.0 / (sum(frame_times) / len(frame_times)), 1) if frame_times else 0.0
 
             with self.lock:
-                self.latest_jpeg = jpeg_bytes
+                if jpeg_bytes is not None:
+                    self.latest_jpeg = jpeg_bytes
                 self.latest_frame_time = time.time()
                 self.fps = fps
                 self.scan_ms = round(scan_elapsed, 1)
@@ -2440,6 +2556,7 @@ class Handler(BaseHTTPRequestHandler):
                             last_sent_time = 0.0
                         else:
                             break
+                worker._last_mjpeg_ts = time.time()
                 with worker.lock:
                     jpeg = worker.latest_jpeg
                     frame_ts = getattr(worker, 'latest_frame_time', 0.0)
@@ -2452,7 +2569,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(f'Content-Length: {len(jpeg)}\r\n\r\n'.encode('ascii'))
                         self.wfile.write(jpeg)
                         self.wfile.write(b'\r\n')
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         break
                 time.sleep(0.02)
             return
