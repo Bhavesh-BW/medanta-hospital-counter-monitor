@@ -13,9 +13,9 @@
   --text-secondary: #4a4a4a;
   --text-muted: #8a7d78;
 
-  --medanta-blue: #d45770;
-  --medanta-indigo: #9a3148;
-  --medanta-cyan: #c0445c;
+  --harley-rose: #d45770;
+  --harley-deep: #9a3148;
+  --harley-soft: #c0445c;
 
   --status-green: #10b981;
   --status-green-bg: #ecfdf5;
@@ -377,7 +377,7 @@ body {
   transition: all 0.15s;
 }
 
-.btn-primary { background: var(--medanta-blue); color: white; }
+.btn-primary { background: var(--harley-rose); color: white; }
 .btn-primary:hover { background: #0369a1; }
 .btn-secondary { background: white; border-color: var(--border-card); color: #334155; }
 .btn-secondary:hover { background: #f8fafc; }
@@ -526,7 +526,7 @@ body {
 
 .event-thumb:hover {
   transform: scale(1.12);
-  border-color: var(--medanta-blue);
+  border-color: var(--harley-rose);
   box-shadow: 0 4px 10px rgba(2, 132, 199, 0.35);
 }
 

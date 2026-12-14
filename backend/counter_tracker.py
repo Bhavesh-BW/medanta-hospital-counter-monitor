@@ -1,6 +1,6 @@
 """Harley's — Counter & Queue Monitoring System.
 
-Real-time continuous multi-camera analysis for hospital service counters:
+Real-time continuous multi-camera analysis for Harley's bakery counters:
 1. Live Person Detection & Tracking (YOLO11 COCO class 0 with IoU + Centroid dwell tracking).
 2. Dynamic Dual-Zone Spatial Logic:
    - Staff / Cashier Zone: Staff presence tracking.
@@ -829,7 +829,7 @@ def _point_in_norm_poly(point_norm, poly_norm):
 def estimate_zone_capacity(poly_norm):
     """
     Calculates recommended maximum queue capacity based on the polygon area.
-    Standard hospital queue spacing: ~0.8m - 1.0m per person in queue.
+    Bakery queue spacing: about 0.8m to 1.0m per person in the queue.
     """
     n = len(poly_norm)
     if n < 3:

@@ -15,10 +15,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("prepare_training")
 
 OLD_DATASET_DIR = Path(r"C:\Users\Dell\Downloads\mobile_yolo_v3_dataset")
-NEW_SAMPLES_DIR = Path(r"C:\Users\Dell\Desktop\bw_repo\medanta-hospital-counter-monitor\backend\samples")
-OUTPUT_DATASET_DIR = Path(r"C:\Users\Dell\Desktop\bw_repo\medanta-hospital-counter-monitor\dataset")
-OUTPUT_ZIP_FILE = Path(r"C:\Users\Dell\Desktop\bw_repo\medanta-hospital-counter-monitor\dataset_for_colab.zip")
-EXISTING_BEST_PT = Path(r"C:\Users\Dell\Desktop\bw_repo\medanta-hospital-counter-monitor\backend\models\best.pt")
+NEW_SAMPLES_DIR = Path(r"C:\Users\Dell\Desktop\bw_repo\harleys-counter\backend\samples")
+OUTPUT_DATASET_DIR = Path(r"C:\Users\Dell\Desktop\bw_repo\harleys-counter\dataset")
+OUTPUT_ZIP_FILE = Path(r"C:\Users\Dell\Desktop\bw_repo\harleys-counter\dataset_for_colab.zip")
+EXISTING_BEST_PT = Path(r"C:\Users\Dell\Desktop\bw_repo\harleys-counter\backend\models\best.pt")
 
 CLASS_MAP = {
     "using_phone": 0,

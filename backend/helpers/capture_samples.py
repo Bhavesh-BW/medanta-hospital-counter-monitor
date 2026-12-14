@@ -1,7 +1,7 @@
 """Video Frame Sample Extraction Helper.
 
 Extracts frames at a fixed 1 FPS rate (1 frame every 1.0 second) from videos
-in the 'video_samples_medanta' folder and saves them ready for AnyLabeling
+in the 'video_samples' folder and saves them ready for AnyLabeling
 into 'backend/samples/'.
 """
 
@@ -15,7 +15,7 @@ import numpy as np
 # ==============================================================================
 # 🎯 CONFIGURE YOUR VIDEO HERE:
 # Change VIDEO_NAME below whenever you want to process a different video.
-# (The video must be located in the 'video_samples_medanta' folder).
+# (The video must be located in the 'video_samples' folder).
 # ==============================================================================
 VIDEO_NAME = "reception2_20261113_143448_60s.mp4"
 INTERVAL_SECONDS = 1.0  # 1 FPS sampling: extracts exactly 1 frame every 1.0 second
@@ -24,7 +24,7 @@ INTERVAL_SECONDS = 1.0  # 1 FPS sampling: extracts exactly 1 frame every 1.0 sec
 # Directory Paths
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent.parent
-DEFAULT_VIDEO_DIR = ROOT_DIR / "video_samples_medanta"
+DEFAULT_VIDEO_DIR = ROOT_DIR / "video_samples"
 DEFAULT_OUTPUT_DIR = SCRIPT_DIR.parent / "samples"
 
 
@@ -37,7 +37,7 @@ def extract_video_samples(
     """Extracts 1 frame every interval_seconds (1 FPS) from a video file.
 
     Args:
-        video_name: Name of the video file inside 'video_samples_medanta'.
+        video_name: Name of the video file inside 'video_samples'.
         interval_seconds: Seconds between extracted frames (default: 1.0 = 1 FPS).
         video_dir: Folder containing the source video files.
         output_dir: Folder where extracted JPEG images are saved.
@@ -134,7 +134,7 @@ if __name__ == "__main__":
         "--video",
         type=str,
         default=VIDEO_NAME,
-        help=f"Video file name inside video_samples_medanta (default: {VIDEO_NAME})",
+        help=f"Video file name inside video_samples (default: {VIDEO_NAME})",
     )
     parser.add_argument(
         "--interval",

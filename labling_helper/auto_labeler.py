@@ -1,4 +1,4 @@
-"""Automated labeling module for hospital counter CCTV images.
+"""Automated labeling module for Harley's counter camera images.
 Generates AnyLabeling compatible JSON annotation files.
 """
 
