@@ -53,6 +53,9 @@ export default function App() {
   const [modalImageLoaded, setModalImageLoaded] = useState(false);
   const [modalImageError, setModalImageError] = useState(false);
   const [bigScreenCounter, setBigScreenCounter] = useState(null);
+  const [fullscreenCounter, setFullscreenCounter] = useState(null);
+  const [isBrowserFullscreen, setIsBrowserFullscreen] = useState(false);
+  const fullscreenStageRef = useRef(null);
   const [activeZoneType, setActiveZoneType] = useState('staff_zone');
   const [isAddCounterOpen, setIsAddCounterOpen] = useState(false);
   const [isManageCamerasOpen, setIsManageCamerasOpen] = useState(false);
@@ -62,6 +65,7 @@ export default function App() {
   const [isSavingCamera, setIsSavingCamera] = useState(false);
   const [viewMode, setViewMode] = useState('single'); // 'single' (focused selected counter) | 'grid' (all side-by-side)
   const [isStreamPlaying, setIsStreamPlaying] = useState(true);
+  const [streamNonce, setStreamNonce] = useState(0);
   const [trendViewMode, setTrendViewMode] = useState('rolling'); // 'rolling' | 'hourly'
   const hourlyScrollRef = useRef(null);
   const [clearStatus, setClearStatus] = useState('');
@@ -91,6 +95,10 @@ export default function App() {
         }
         if (data.event_counts) {
           setCategoryCounts(data.event_counts);
+        }
+        if (data.anger_detection_enabled === false && activeEventCategory === 'anger') {
+          setActiveEventCategory('all');
+          setEventPage(1);
         }
       }
       fetch(`${API_BASE}/api/feed-source`).then(r => r.ok ? r.json() : null).then(fs => {
@@ -190,6 +198,42 @@ export default function App() {
     return () => clearInterval(interval);
   }, [selectedCounterId, timeRange, activeEventCategory, eventPage, eventsPerPage, eventFilter]);
 
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsBrowserFullscreen(Boolean(document.fullscreenElement));
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && fullscreenCounter && !document.fullscreenElement) {
+        setFullscreenCounter(null);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [fullscreenCounter]);
+
+  const closeFullscreenView = async () => {
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch (_) {}
+    }
+    setFullscreenCounter(null);
+  };
+
+  const toggleBrowserFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement && fullscreenStageRef.current?.requestFullscreen) {
+        await fullscreenStageRef.current.requestFullscreen();
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch (_) {}
+  };
+
   const selectedCounter = (selectedCounterId === 'all' ? counters[0] : counters.find(c => c.id === selectedCounterId)) || counters[0] || {
     id: 'recep1',
     name: 'Main Reception 1',
@@ -275,6 +319,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.mode) {
         setFeedSource(data.mode);
+        setStreamNonce((n) => n + 1);
         fetchState();
         fetchEvents();
       }
@@ -372,6 +417,7 @@ export default function App() {
         setCounters((prev) => prev.map((c) => (c.id === editingCameraId ? { ...c, ...updated } : c)));
         setEditingCameraId(null);
         setEditCameraForm(null);
+        setStreamNonce((n) => n + 1);
         setCameraActionStatus('✅ Camera updated!');
         fetchState();
         setTimeout(() => setCameraActionStatus(''), 2500);
@@ -457,6 +503,7 @@ export default function App() {
 
   const selectedWorkerState = state?.workers?.[selectedCounter.id] || {};
   const isSelectedUnattended = selectedWorkerState.status === 'unattended';
+  const angerDetectionEnabled = Boolean(state?.anger_detection_enabled);
 
   return (
     <div className="app-container">
@@ -1003,7 +1050,7 @@ export default function App() {
                         <span className="badge" style={{ background: '#f1f5f9', color: '#64748b', border: '1px solid #e2e8f0' }}>Closed (Off-Shift)</span>
                       ) : isUnattended ? (
                         <span className="badge badge-unattended">Unattended</span>
-                      ) : w.anger_detected ? (
+                      ) : angerDetectionEnabled && w.anger_detected ? (
                         <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', fontWeight: 700 }}>😠 Angry Customer</span>
                       ) : w.phone_usage_active ? (
                         <span className="badge" style={{ background: '#fdf2f8', color: '#db2777', border: '1px solid #fbcfe8', fontWeight: 700 }}>📱 Phone in Use</span>
@@ -1051,21 +1098,32 @@ export default function App() {
                 {selectedCounter.name} ({isStreamPlaying ? (selectedWorkerState.fps ? `${selectedWorkerState.fps} FPS` : 'Connecting...') : 'Paused'})
               </div>
             </div>
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
               <button
                 className={`btn ${isStreamPlaying ? 'btn-secondary' : 'btn-primary'} btn-sm`}
                 onClick={() => setIsStreamPlaying(!isStreamPlaying)}
                 title={isStreamPlaying ? "Pause video stream to save browser bandwidth and CPU" : "Resume video stream"}
-                style={{ fontSize: 11.5, padding: '3px 9px' }}
+                style={{ fontSize: 11.5, padding: '4px 9px' }}
               >
-                {isStreamPlaying ? '⏸ Pause Stream' : '▶ Play Stream'}
+                {isStreamPlaying ? '⏸ Pause' : '▶ Play'}
               </button>
               <button
-                className="btn btn-secondary btn-sm"
-                onClick={() => openBigScreen(selectedCounter)}
-                style={{ fontSize: 11.5, padding: '3px 9px' }}
+                type="button"
+                className="btn-feed-action"
+                onClick={() => setFullscreenCounter(selectedCounter)}
+                title="View live camera stream in full screen"
               >
-                📐 Setup Zones
+                <span className="btn-feed-action-inner">⛶ Full</span>
+                <span>Screen</span>
+              </button>
+              <button
+                type="button"
+                className="btn-feed-action"
+                onClick={() => openBigScreen(selectedCounter)}
+                title="Open zone setup modal"
+              >
+                <span className="btn-feed-action-inner">📐 Setup</span>
+                <span>Zones</span>
               </button>
             </div>
           </div>
@@ -1078,8 +1136,9 @@ export default function App() {
             {isStreamPlaying ? (
               <>
                 <img
+                  key={`${selectedCounter.id}-${streamNonce}`}
                   className="feed-img"
-                  src={`${API_BASE}/devices/${selectedCounter.id}/stream.mjpg`}
+                  src={`${API_BASE}/devices/${selectedCounter.id}/stream.mjpg?v=${streamNonce}`}
                   alt={selectedCounter.name}
                 />
 
@@ -1212,7 +1271,9 @@ export default function App() {
             { id: 'all', label: `📑 All Incidents (${categoryCounts.all ?? eventsTotal})` },
             { id: 'queue', label: `👥 Queue & Overcrowding (${categoryCounts.queue || 0})` },
             { id: 'mobile', label: `📱 Mobile Phone Usage (${categoryCounts.mobile || 0})` },
-            { id: 'anger', label: `😡 Customer Agitation & Anger (${categoryCounts.anger || 0})` },
+            ...(angerDetectionEnabled
+              ? [{ id: 'anger', label: `😡 Customer Agitation & Anger (${categoryCounts.anger || 0})` }]
+              : []),
           ].map((tab) => (
             <button
               key={tab.id}
@@ -1642,6 +1703,90 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* ── "FULL SCREEN" LIVE STREAM MODAL ── */}
+      {fullscreenCounter && (() => {
+        const fw = state?.workers?.[fullscreenCounter.id] || {};
+        const fStaffCount = fw.staff_count ?? (fw.staff_present ? 1 : 0);
+        const fQueueLen = fw.queue_length ?? 0;
+        const fCap = fullscreenCounter.capacity_threshold ?? 5;
+        return (
+          <div
+            ref={fullscreenStageRef}
+            className="fullscreen-feed-backdrop"
+            onClick={closeFullscreenView}
+          >
+            <div className="fullscreen-feed-shell" onClick={(e) => e.stopPropagation()}>
+              <div className="fullscreen-feed-topbar">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                  <span className="fullscreen-live-dot" style={{ background: fw.error ? '#f59e0b' : '#22c55e' }} />
+                  <div>
+                    <div style={{ fontSize: 16, fontWeight: 800, color: '#f8fafc', lineHeight: 1.2 }}>
+                      {fullscreenCounter.name}
+                    </div>
+                    <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>
+                      {fw.fps ? `${fw.fps} FPS` : 'Connecting...'} · Staff: <strong style={{ color: '#e2e8f0' }}>{fStaffCount}</strong> · Queue: <strong style={{ color: fQueueLen > fCap ? '#f87171' : '#e2e8f0' }}>{fQueueLen} / {fCap}</strong>
+                      {fw.phone_usage_active && (
+                        <span style={{ marginLeft: 10, color: '#f472b6', fontWeight: 700 }}>📱 Phone in Use</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {counters.length > 1 && (
+                    <select
+                      className="fullscreen-counter-select"
+                      value={fullscreenCounter.id}
+                      onChange={(e) => {
+                        const next = counters.find((c) => c.id === e.target.value);
+                        if (next) setFullscreenCounter(next);
+                      }}
+                    >
+                      {counters.map((c) => (
+                        <option key={c.id} value={c.id}>{c.name}</option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    className="fullscreen-action-btn"
+                    onClick={toggleBrowserFullscreen}
+                    title="Toggle native browser fullscreen"
+                  >
+                    {isBrowserFullscreen ? '🗗 Exit Monitor FS' : '🖥️ Browser Fullscreen'}
+                  </button>
+                  <button
+                    type="button"
+                    className="fullscreen-action-btn"
+                    onClick={() => {
+                      const target = fullscreenCounter;
+                      closeFullscreenView();
+                      openBigScreen(target);
+                    }}
+                  >
+                    📐 Setup Zones
+                  </button>
+                  <button
+                    type="button"
+                    className="fullscreen-close-btn"
+                    onClick={closeFullscreenView}
+                  >
+                    ✕ Close
+                  </button>
+                </div>
+              </div>
+              <div className="fullscreen-feed-stage">
+                <img
+                  key={`${fullscreenCounter.id}-${streamNonce}`}
+                  src={`${API_BASE}/devices/${fullscreenCounter.id}/stream.mjpg?v=${streamNonce}`}
+                  alt={fullscreenCounter.name}
+                  className="fullscreen-feed-img"
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ── "+ ADD NEW COUNTER" MODAL ── */}
       {isAddCounterOpen && (

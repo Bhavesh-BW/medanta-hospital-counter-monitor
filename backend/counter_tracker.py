@@ -125,21 +125,22 @@ PHONE_CONFIDENCE_THRESHOLD = float(os.environ.get('PHONE_CONFIDENCE_THRESHOLD', 
 # Minimum confidence for the 'mobile' object class when cross-verifying a using_phone trigger
 MOBILE_OBJECT_CONFIDENCE_THRESHOLD = float(os.environ.get('MOBILE_OBJECT_CONFIDENCE_THRESHOLD', '0.20'))
 # Adaptive inference sizing & frame cadence for smooth CPU playback while keeping full resolution on GPU
-PHONE_DETECTION_IMGSZ = int(os.environ.get('PHONE_DETECTION_IMGSZ', '1280' if 'cuda' in str(DEVICE) else '640'))
-PHONE_SCAN_INTERVAL = max(1, int(os.environ.get('PHONE_SCAN_INTERVAL', '4' if 'cuda' in str(DEVICE) else '10')))
+PHONE_DETECTION_IMGSZ = int(os.environ.get('PHONE_DETECTION_IMGSZ', '1280'))
+PHONE_SCAN_INTERVAL = max(1, int(os.environ.get('PHONE_SCAN_INTERVAL', '4' if 'cuda' in str(DEVICE) else '12')))
 PERSON_SCAN_INTERVAL = max(1, int(os.environ.get('PERSON_SCAN_INTERVAL', '1' if 'cuda' in str(DEVICE) else '3')))
 ANGER_SCAN_INTERVAL = max(1, int(os.environ.get('ANGER_SCAN_INTERVAL', '6' if 'cuda' in str(DEVICE) else '12')))
 # Stage-2 binary crop verifier (yolo11n-cls gatekeeper) + multi-frame confirmation
 PHONE_VERIFIER_MODEL_FILE = os.environ.get('PHONE_VERIFIER_MODEL_FILE', 'phone_verifier.pt')
-PHONE_VERIFIER_THRESHOLD = float(os.environ.get('PHONE_VERIFIER_THRESHOLD', '0.65'))
+PHONE_VERIFIER_THRESHOLD = float(os.environ.get('PHONE_VERIFIER_THRESHOLD', '0.52'))
+PHONE_VERIFIER_BYPASS_MOBILE_CONF = float(os.environ.get('PHONE_VERIFIER_BYPASS_MOBILE_CONF', '0.45'))
 PHONE_VERIFIER_IMGSZ = int(os.environ.get('PHONE_VERIFIER_IMGSZ', '224'))
 PHONE_STREAK_REQUIRED = max(1, int(os.environ.get('PHONE_STREAK_REQUIRED', '2')))
 
 # ── Customer Anger & Agitation Detection Configuration ────────────────────────
 # Restrict emotion detection strictly to customer queue zone (True)
 ANGER_DETECTION_CUSTOMER_ZONE_ONLY = os.environ.get('ANGER_DETECTION_CUSTOMER_ZONE_ONLY', 'True').lower() in ('true', '1', 'yes')
-# Pluggable toggle for customer anger detection
-ENABLE_ANGER_DETECTION = os.environ.get('ENABLE_ANGER_DETECTION', 'True').lower() in ('true', '1', 'yes')
+# Pluggable toggle for customer anger detection (deactivated by default)
+ENABLE_ANGER_DETECTION = os.environ.get('ENABLE_ANGER_DETECTION', 'False').lower() in ('true', '1', 'yes')
 # Confidence threshold for customer anger & agitation (0.55 high threshold to prevent neutral face misclassifications)
 ANGER_THRESHOLD = float(os.environ.get('ANGER_THRESHOLD', os.environ.get('ANGER_CONFIDENCE_THRESHOLD', '0.55')))
 ANGER_CONFIDENCE_THRESHOLD = ANGER_THRESHOLD
@@ -680,6 +681,8 @@ class Store:
             if severity and severity != 'all':
                 where_clauses.append('severity = ?')
                 params.append(severity)
+            if not ENABLE_ANGER_DETECTION:
+                where_clauses.append("event_type NOT IN ('anger_detected', 'customer_agitation', 'customer_anger')")
             if category and category != 'all':
                 if category == 'queue':
                     where_clauses.append("event_type IN ('high_queue', 'unattended_alert')")
@@ -746,13 +749,16 @@ class Store:
             rows = cur.fetchall()
             counts = {'all': 0, 'queue': 0, 'mobile': 0, 'anger': 0}
             for etype, cnt in rows:
+                if etype in ('anger_detected', 'customer_agitation', 'customer_anger'):
+                    if ENABLE_ANGER_DETECTION:
+                        counts['all'] += cnt
+                        counts['anger'] += cnt
+                    continue
                 counts['all'] += cnt
                 if etype in ('high_queue', 'unattended_alert'):
                     counts['queue'] += cnt
                 elif 'phone' in etype:
                     counts['mobile'] += cnt
-                elif etype in ('anger_detected', 'customer_agitation', 'customer_anger'):
-                    counts['anger'] += cnt
             return counts
 
 
@@ -1236,9 +1242,11 @@ class CounterWorker(threading.Thread):
                             if overlapping_not_using and max(overlapping_not_using) >= pc:
                                 continue
 
-                            # Require an actual 'mobile' detection on/near this person when model supports it
+                            # Require an actual 'mobile' detection on/near this person when model supports it,
+                            # unless Stage-2 verifier is active and Stage-1 'using_phone' confidence is already strong.
                             if has_mobile_class and (not mobile_dets or not _mobile_matches_person(pb, mobile_dets)):
-                                continue
+                                if self.model_pool.phone_verifier is None or pc < PHONE_VERIFIER_BYPASS_MOBILE_CONF:
+                                    continue
 
                             # Overlap with tracked person
                             overlaps_person = len(self.tracks) == 0 or any(
@@ -1249,7 +1257,7 @@ class CounterWorker(threading.Thread):
                                 stage1_candidates.append((pb, pc))
 
                         # Multi-frame confirmation (PHONE_STREAK_REQUIRED) + Stage-2 binary verifier gatekeeper
-                        streak_ttl = max(6.0, PHONE_SCAN_INTERVAL * 0.8)
+                        streak_ttl = max(12.0, PHONE_SCAN_INTERVAL * (1.2 if 'cuda' not in str(DEVICE) else 0.8))
                         self.phone_candidate_streaks = [
                             st for st in self.phone_candidate_streaks
                             if (now - st['last']) <= streak_ttl
@@ -2174,6 +2182,7 @@ class CounterServer:
             return {
                 'running': True,
                 'device': DEVICE,
+                'anger_detection_enabled': ENABLE_ANGER_DETECTION,
                 'time_range': time_range,
                 'counter_id': target_cid,
                 'kpis': selected_kpis,
@@ -2416,7 +2425,21 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
             last_sent_time = 0.0
-            while worker.running:
+            while _SERVER.running:
+                if not worker.running:
+                    replacement = _SERVER.workers.get(cid)
+                    if replacement is not None and replacement is not worker and replacement.running:
+                        worker = replacement
+                        last_sent_time = 0.0
+                    else:
+                        # Briefly wait during worker swap (e.g. URL update or feed mode switch)
+                        time.sleep(0.1)
+                        replacement = _SERVER.workers.get(cid)
+                        if replacement is not None and replacement.running:
+                            worker = replacement
+                            last_sent_time = 0.0
+                        else:
+                            break
                 with worker.lock:
                     jpeg = worker.latest_jpeg
                     frame_ts = getattr(worker, 'latest_frame_time', 0.0)
