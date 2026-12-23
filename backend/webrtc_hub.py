@@ -64,7 +64,7 @@ class LatestJpegTrack(VideoStreamTrack):
             self._start = now
             self._timestamp = 0
         else:
-            self._timestamp += 7500  # 12 fps at a 90 kHz clock
+            self._timestamp += 4500  # 20 fps at a 90 kHz clock
             lag = now - (self._start + self._timestamp / 90000)
             if lag > 0.15:
                 # A slow frame must not pile up. Show the newest picture now.

@@ -116,7 +116,7 @@ CUSTOMER_CAMERAS = [
     {'id': 'cash_counter_FR', 'name': 'Cash counter front right', 'url': f'{RTSP_BASE}/cash_counter_FR'},
     {'id': 'cash_counter_FL', 'name': 'Cash counter front left', 'url': f'{RTSP_BASE}/cash_counter_FL'},
 ]
-DEVICE = os.environ.get('DEVICE', 'cuda:0' if torch.cuda.is_available() else 'cpu')
+DEVICE = os.environ.get('DEVICE', 'cuda:0' if torch.cuda.is_available() else ('mps' if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available() else 'cpu'))
 
 # ── Stream Source Flag ─────────────────────────────────────────────────────────
 # Set USE_VIDEO_FALLBACK = True  → use local video file from backend/videos/
@@ -869,6 +869,7 @@ class RTSPGrabber(threading.Thread):
                 pass
 
             if not cap.isOpened():
+                cap.release()
                 with self.lock:
                     self.is_connected = False
                     self.latest_frame = None
@@ -879,13 +880,7 @@ class RTSPGrabber(threading.Thread):
                 self.is_connected = True
 
             while self.running:
-                got = False
-                for _ in range(3):
-                    if not cap.grab():
-                        got = False
-                        break
-                    got = True
-                ret, frame = cap.retrieve() if got else (False, None)
+                ret, frame = cap.read()
                 if not ret or frame is None:
                     with self.lock:
                         self.is_connected = False
@@ -904,9 +899,9 @@ class RTSPGrabber(threading.Thread):
                     self._last_encode = now
                     view_h, view_w = frame.shape[:2]
                     view = frame
-                    if view_w > 960:
-                        view = cv2.resize(frame, (960, max(1, int(view_h * 960 / view_w))))
-                    ok_j, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                    if view_w > 1280:
+                        view = cv2.resize(frame, (1280, max(1, int(view_h * 1280 / view_w))), interpolation=cv2.INTER_AREA)
+                    ok_j, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
                     if ok_j:
                         with self.lock:
                             self.preview_jpeg = buf.tobytes()
@@ -917,7 +912,9 @@ class RTSPGrabber(threading.Thread):
 
     def get_latest_frame(self):
         with self.lock:
-            return self.latest_frame, self.is_connected
+            if self.latest_frame is None or (time.time() - self.last_frame_time > 10.0):
+                return None, False
+            return self.latest_frame.copy(), self.is_connected
 
     def stop(self):
         self.running = False
@@ -1297,6 +1294,13 @@ class CounterWorker(threading.Thread):
 
                 for di, (box, conf) in enumerate(detections):
                     if di not in matched_dets:
+                        # Skip duplicate overlapping boxes for an already-tracked active person
+                        is_dup = any(
+                            tr.misses == 0 and _boxes_overlap(tr.bbox, box, min_iou=0.35, min_coverage=0.65)
+                            for tr in self.tracks
+                        )
+                        if is_dup:
+                            continue
                         new_tr = Track(self.next_track_id, box, conf, now)
                         self.next_track_id += 1
                         self.tracks.append(new_tr)
@@ -1321,11 +1325,9 @@ class CounterWorker(threading.Thread):
                     _point_in_norm_poly(pt_torso, staff_poly)
                 )
                 in_queue = _point_in_norm_poly(pt_foot, queue_poly)
-                # A person standing in the queue is a customer until their face
-                # matches an enrolled employee twice. Overlap with the staff zone
-                # does not turn them into staff.
-                if in_queue:
-                    in_staff = False
+                # Staff always takes priority over queue so staff members are never counted as customers.
+                if in_staff or tr.is_employee:
+                    in_queue = False
                 tr.in_staff_zone = in_staff
                 tr.in_queue_zone = in_queue
                 if in_staff:
@@ -1363,13 +1365,10 @@ class CounterWorker(threading.Thread):
             self._note_customers(frame, now)
 
             for tr in self.tracks:
-                if tr.in_staff_zone:
+                if tr.in_staff_zone or tr.is_employee:
                     tr.role = 'staff'
-                    persons_in_staff += 1
-                    tr.entry_queue_time = None
-                elif tr.in_queue_zone and tr.is_employee:
-                    # An enrolled employee standing in the queue is not a customer.
-                    tr.role = 'staff'
+                    if tr.misses == 0:
+                        persons_in_staff += 1
                     tr.entry_queue_time = None
                     tr.dwell_seconds = 0.0
                 elif tr.in_queue_zone:
@@ -1379,7 +1378,9 @@ class CounterWorker(threading.Thread):
 
                     if tr.dwell_seconds >= 1.2:
                         tr.role = 'queue'
-                        persons_in_queue.append(tr)
+                        # Only count currently visible tracks (misses == 0) so stale/ghost tracks never inflate queue_count
+                        if tr.misses == 0:
+                            persons_in_queue.append(tr)
                     else:
                         tr.role = 'entering_queue'
                 else:
@@ -1540,13 +1541,15 @@ class CounterWorker(threading.Thread):
                              persons_in_staff, queue_count, avg_dwell, status, unattend_duration,
                              cap_thresh, serv_mins, in_monitoring, is_file, scale_x=scale_x, scale_y=scale_y)
 
-            _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
             jpeg_bytes = enc.tobytes()
 
             # Trigger incident alert events with annotated snapshot evidence
             if in_monitoring and queue_count > 0:
                 if staff_present and queue_count > cap_thresh:
-                    if now - self.last_queue_alert_sent > 60:
+                    if getattr(self, 'high_queue_since', None) is None:
+                        self.high_queue_since = now
+                    if (now - self.high_queue_since) >= 2.0 and (now - self.last_queue_alert_sent) > 60:
                         self.last_queue_alert_sent = now
                         self.store.log_event({
                             'counter_id': self.config['id'],
@@ -1560,7 +1563,9 @@ class CounterWorker(threading.Thread):
                             'details': f"Queue length ({queue_count}) exceeded capacity threshold ({cap_thresh})",
                             'photo': jpeg_bytes
                         })
-                elif not staff_present and unattend_duration >= unattend_sec:
+                else:
+                    self.high_queue_since = None
+                if not staff_present and unattend_duration >= unattend_sec:
                     if now - self.last_unattended_alert_sent > 90:
                         self.last_unattended_alert_sent = now
                         self.store.log_event({
@@ -2623,6 +2628,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(f'Content-Length: {len(jpeg)}\r\n\r\n'.encode('ascii'))
                         self.wfile.write(jpeg)
                         self.wfile.write(b'\r\n')
+                        self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError):
                         break
                 time.sleep(0.02)
